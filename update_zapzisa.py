@@ -4099,7 +4099,7 @@ def build_live_timeliness_cards(now_dt, full_episodes, comp_recs=None):
 
 
 # =========================================================================
-# KYOBO BOOKSTORE BESTSELLERS (잡지사 결 교양 도서 · 주제 발굴 & 저자 섭외)
+# KYOBO BOOKSTORE BESTSELLERS (정확한 원제 + 실제 책 표지 사진 + 저자 섭외)
 # =========================================================================
 KYOBO_SKIP_BOOK_RE = re.compile(
     r"(토익|TOEIC|토플|TOEFL|텝스|TEPS|JLPT|HSK|수능|기출문제|기출|자격증|한국사능력검정|운전면허|공무원|"
@@ -4132,7 +4132,7 @@ def _is_likely_korean_author(name):
 def _infer_book_topic_and_slot(title, cat_label, author_name, is_kr):
     clean_t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(title or "")).strip()
     core = re.split(r"[:：\-·|]", clean_t)[0].strip() or clean_t
-    core = core[:24].strip()
+    core = core[:28].strip()
     _, inferred_slot = infer_timeliness_category_and_slot(f"{title} {cat_label}")
     if cat_label == "역사·문화":
         slot = "화 박광일 · 월 썬킴"
@@ -4145,8 +4145,214 @@ def _infer_book_topic_and_slot(title, cat_label, author_name, is_kr):
     return core, slot
 
 
+def _book_title_similarity_ok(orig_title, cand_title, orig_author="", cand_author=""):
+    """서점 검색 결과 책이 원래 찾던 책과 동일 도서인지 검증"""
+    o_norm = re.sub(r"[^가-힣a-z0-9]", "", str(orig_title or "").lower())
+    c_norm = re.sub(r"[^가-힣a-z0-9]", "", str(cand_title or "").lower())
+    if not o_norm or not c_norm:
+        return False
+    if o_norm in c_norm or c_norm in o_norm:
+        return True
+    o_toks = [t for t in re.findall(r"[가-힣]{2,}|[a-z0-9]{2,}", str(orig_title or "").lower())]
+    if o_toks:
+        hit = sum(1 for t in o_toks if t in c_norm)
+        if hit / len(o_toks) >= 0.5:
+            return True
+    p_auth = _extract_primary_author_name(orig_author)
+    if p_auth and len(p_auth) >= 2 and p_auth.lower() in str(cand_author or "").lower():
+        if o_toks and any(t in c_norm for t in o_toks):
+            return True
+    return False
+
+
+def _lookup_kyobo_search_book(title, author=""):
+    """교보문고 검색 페이지에서 정확한 정식 도서명 + 상세 URL + 표지 이미지(ISBN13) 추출"""
+    q_str = f"{title} {_extract_primary_author_name(author)}".strip()
+    if not q_str:
+        return None
+    url = f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(q_str)}&gbCode=TOT&target=total"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "ko-KR,ko;q=0.9",
+            "Referer": "https://www.kyobobook.co.kr/",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as res:
+            page = res.read().decode("utf-8", "ignore")
+        # 상품 카드 단위 파싱
+        items = re.findall(r'<li[^>]*class="[^"]*prod_item[^"]*"[^>]*>(.*?)</li>', page, re.S)
+        for blk in items[:5]:
+            link_m = re.search(r'href="(https://product\.kyobobook\.co\.kr/detail/[A-Z0-9]+)"', blk)
+            # 정식 도서명 span[id^="cmdtName_"] 또는 prod_info 내부 텍스트
+            name_m = re.search(r'<span[^>]+id="cmdtName_[^"]*"[^>]*>(.*?)</span>', blk, re.S)
+            if not name_m:
+                name_m = re.search(r'class="[^"]*prod_info[^"]*"[^>]*>(.*?)</a>', blk, re.S)
+            bid_m = re.search(r'data-(?:kbbfn-)?bid="(\d{13})"', blk)
+            if not bid_m:
+                bid_m = re.search(r'contents\.kyobobook\.co\.kr/[^"\']+/pdt/(\d{13})\.jpg', blk)
+            img_m = re.search(r'src="(https://contents\.kyobobook\.co\.kr/[^"]+)"', blk)
+            auth_m = re.search(r'class="[^"]*author[^"]*"[^>]*>(.*?)</a>', blk, re.S)
+            cand_title = _clean_html_text(name_m.group(1)) if name_m else ""
+            cand_title = re.sub(r"^\s*\[(?:국내도서|외국도서|eBook|오디오북)\]\s*", "", cand_title).strip()
+            cand_auth = _clean_html_text(auth_m.group(1)) if auth_m else ""
+            if not cand_title or not _book_title_similarity_ok(title, cand_title, author, cand_auth):
+                continue
+            isbn13 = bid_m.group(1) if bid_m else ""
+            cover = f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{isbn13}.jpg" if isbn13 else (html.unescape(img_m.group(1)) if img_m else "")
+            return {
+                "title": cand_title[:110],
+                "url": link_m.group(1) if link_m else "",
+                "coverUrl": cover,
+                "isbn13": isbn13,
+                "author": _clean_book_author(cand_auth) if cand_auth else "",
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _lookup_aladin_book(title, author=""):
+    """알라딘 도서 검색으로 정확한 정식 도서명 + 표지 이미지 추출 (교보 차단 시 폴백)"""
+    q_str = f"{title} {_extract_primary_author_name(author)}".strip()
+    if not q_str:
+        return None
+    url = f"https://www.aladin.co.kr/search/wsearchresult.aspx?SearchTarget=Book&SearchWord={urllib.parse.quote(q_str)}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+            "Accept-Language": "ko-KR,ko;q=0.9",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as res:
+            page = res.read().decode("utf-8", "ignore")
+        blocks = re.findall(r'<div[^>]*class="ss_book_box"[^>]*>(.*?)</div>\s*</div>\s*</div>', page, re.S)
+        if not blocks:
+            blocks = page.split('class="ss_book_box"')[1:6]
+        for blk in blocks[:5]:
+            tm = re.search(r'<a[^>]*class="bo3"[^>]*>(.*?)</a>', blk, re.S)
+            im = re.search(r'(https?://image\.aladin\.co\.kr/product/[^"\'\s]+\.(?:jpg|jpeg|png|webp))', blk, re.I)
+            isbn_m = re.search(r'\b(97[89]\d{10})\b', blk)
+            cand_title = _clean_html_text(tm.group(1)) if tm else ""
+            if not cand_title or not _book_title_similarity_ok(title, cand_title, author, blk[:600]):
+                continue
+            cover = im.group(1).replace("http://", "https://").replace("coversum", "cover200") if im else ""
+            isbn13 = isbn_m.group(1) if isbn_m else ""
+            return {
+                "title": cand_title[:110],
+                "coverUrl": f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{isbn13}.jpg" if isbn13 else cover,
+                "fallbackCoverUrl": cover,
+                "isbn13": isbn13,
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _lookup_google_books(title, author=""):
+    """Google Books API (해외 Actions IP 100% 통과)로 정확한 원제 + ISBN13 + 표지 이미지 추출"""
+    p_auth = _extract_primary_author_name(author)
+    q = f"{title} {p_auth}".strip()
+    if not q:
+        return None
+    url = f"https://www.googleapis.com/books/v1/volumes?q={urllib.parse.quote(q)}&langRestrict=ko&maxResults=4"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as res:
+            data = json.loads(res.read().decode("utf-8", "ignore"))
+        for item in (data.get("items") or []):
+            vi = item.get("volumeInfo") or {}
+            gt = _clean_html_text(vi.get("title") or "")
+            sub = _clean_html_text(vi.get("subtitle") or "")
+            full_t = f"{gt}: {sub}" if (sub and len(gt) + len(sub) <= 58 and sub.lower() not in gt.lower()) else gt
+            g_auth = ", ".join(vi.get("authors") or [])
+            if not gt or not _book_title_similarity_ok(title, full_t, author, g_auth):
+                continue
+            isbn13 = ""
+            for ident in (vi.get("industryIdentifiers") or []):
+                if ident.get("type") == "ISBN_13" and re.fullmatch(r"97[89]\d{10}", str(ident.get("identifier") or "")):
+                    isbn13 = str(ident["identifier"])
+                    break
+            imgs = vi.get("imageLinks") or {}
+            g_thumb = str(imgs.get("thumbnail") or imgs.get("smallThumbnail") or "").replace("http://", "https://").replace("&edge=curl", "")
+            kyobo_cdn = f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{isbn13}.jpg" if isbn13 else ""
+            return {
+                "title": full_t[:110],
+                "publisher": _clean_html_text(vi.get("publisher") or "")[:30],
+                "isbn13": isbn13,
+                "coverUrl": kyobo_cdn or g_thumb,
+                "fallbackCoverUrl": g_thumb,
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _enrich_exact_book_metadata(book):
+    """책 1권의 정식 원제목과 실제 표지 이미지(교보 CDN → 알라딘 → Google Books) 보강"""
+    title = str(book.get("title") or "").strip()
+    author = str(book.get("author") or "").strip()
+    if not title:
+        return book
+
+    isbn13 = re.sub(r"[^0-9]", "", str(book.get("isbn13") or ""))
+    if re.fullmatch(r"97[89]\d{10}", isbn13) and not book.get("coverUrl"):
+        book["coverUrl"] = f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{isbn13}.jpg"
+
+    has_exact_kyobo = bool(book.get("coverUrl") and "product.kyobobook.co.kr/detail/" in str(book.get("url") or ""))
+    if has_exact_kyobo:
+        return book
+
+    # 1) 교보문고 직접 검색
+    k_hit = _lookup_kyobo_search_book(title, author)
+    if k_hit:
+        if k_hit.get("title"):
+            book["title"] = k_hit["title"]
+        if k_hit.get("url"):
+            book["url"] = k_hit["url"]
+        if k_hit.get("coverUrl"):
+            book["coverUrl"] = k_hit["coverUrl"]
+        if k_hit.get("isbn13"):
+            book["isbn13"] = k_hit["isbn13"]
+        if book.get("coverUrl"):
+            return book
+
+    # 2) 알라딘 도서 검색
+    a_hit = _lookup_aladin_book(title, author)
+    if a_hit:
+        if a_hit.get("title") and len(a_hit["title"]) >= len(title):
+            book["title"] = a_hit["title"]
+        if a_hit.get("coverUrl"):
+            book["coverUrl"] = a_hit["coverUrl"]
+        if a_hit.get("fallbackCoverUrl"):
+            book["fallbackCoverUrl"] = a_hit["fallbackCoverUrl"]
+        if a_hit.get("isbn13"):
+            book["isbn13"] = a_hit["isbn13"]
+        if book.get("coverUrl"):
+            return book
+
+    # 3) Google Books API 폴백 (해외 IP 무차단)
+    g_hit = _lookup_google_books(title, author)
+    if g_hit:
+        if g_hit.get("title") and len(g_hit["title"]) >= len(title):
+            book["title"] = g_hit["title"]
+        if g_hit.get("publisher") and not book.get("publisher"):
+            book["publisher"] = g_hit["publisher"]
+        if g_hit.get("isbn13"):
+            book["isbn13"] = g_hit["isbn13"]
+        if g_hit.get("coverUrl") and not book.get("coverUrl"):
+            book["coverUrl"] = g_hit["coverUrl"]
+        if g_hit.get("fallbackCoverUrl"):
+            book["fallbackCoverUrl"] = g_hit["fallbackCoverUrl"]
+    return book
+
+
 def _fetch_kyobo_api_category(clst_code, cat_label, per=14):
-    """교보문고 온라인 주간 베스트셀러 JSON API (Tier 1)"""
+    """교보문고 온라인 주간 베스트셀러 JSON API (Tier 1 — 원제목·ISBN13·표지 100% 정확)"""
     url = (
         f"https://store.kyobobook.co.kr/api/gw/best/best-seller/online"
         f"?page=1&per={per}&period=002&bsslBksClstCode={urllib.parse.quote(clst_code)}&dsplGbCode=001"
@@ -4183,16 +4389,17 @@ def _fetch_kyobo_api_category(clst_code, cat_label, per=14):
                 if sale_id
                 else f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(title)}"
             )
-            cover_url = f"https://contents.kyobobook.co.kr/sih/fit-in/200x0/pdt/{cmdt_code}.jpg" if cmdt_code else ""
+            cover_url = f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{cmdt_code}.jpg" if cmdt_code else ""
             out.append({
                 "category": cat_label,
                 "rank": rank,
-                "title": title[:72],
+                "title": title[:110],
                 "author": author,
                 "publisher": publisher[:30],
                 "summary": inbn_desc[:110],
                 "url": book_url,
                 "coverUrl": cover_url,
+                "isbn13": cmdt_code if re.fullmatch(r"97[89]\d{10}", cmdt_code) else "",
                 "pubDate": str(row.get("rlseDate") or "")[:10],
             })
         return out
@@ -4201,7 +4408,7 @@ def _fetch_kyobo_api_category(clst_code, cat_label, per=14):
 
 
 def _curate_kyobo_with_gemini(raw_books, now_dt):
-    """교보문고 수집 도서 중 잡지사 결(역사·과학·인문·예술·교양)에 맞는 16권만 추리고 방송 주제·앵글 생성"""
+    """교보문고 수집 도서 중 잡지사 결(역사·과학·인문·예술·교양)에 맞는 16권만 추리고 방송 주제·앵글 생성 (원제 유지)"""
     if not GEMINI_API_KEY or len(raw_books) < 4:
         return []
     compact = [
@@ -4224,6 +4431,7 @@ def _curate_kyobo_with_gemini(raw_books, now_dt):
 - 소설, 시집, 가벼운 힐링·연애 에세이, 자기계발·성공학, 수험서·자격증·어학, 주식/부동산 재테크, 사주·타로, 필사책, 어린이 학습만화
 [선별 & 가공 규칙]
 - 역사·문화 / 과학 / 인문 / 예술·교양이 골고루 들어가게 선별
+- 원본 책 제목은 수정하지 않습니다(idx로 원본 매칭).
 - 각 책마다 잡지사에서 바로 다룰 수 있는 구체적인 **방송 주제명(jabjisaTopic)**과 **흥미로운 1줄 질문 앵글(broadcastAngle)**을 제안
 [JSON 형식]
 [
@@ -4257,7 +4465,7 @@ JSON 배열 외 다른 문장은 출력하지 마세요."""
         out.append({
             **orig,
             "category": cat,
-            "jabjisaTopic": _clean_html_text(item.get("jabjisaTopic") or "")[:32],
+            "jabjisaTopic": _clean_html_text(item.get("jabjisaTopic") or "")[:36],
             "broadcastAngle": _clean_html_text(item.get("broadcastAngle") or orig.get("summary") or "")[:120],
             "suggestedSlot": _clean_html_text(item.get("suggestedSlot") or "")[:28],
             "keywords": [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip() and len(str(k).strip()) >= 2][:4],
@@ -4271,27 +4479,29 @@ def _fetch_kyobo_via_gemini_search(now_dt):
     """교보문고 API가 해외 GitHub Actions IP에서 차단될 때 Gemini 웹 검색으로 잡지사 결 교보문고 베스트셀러 수집 (Tier 2)"""
     if not GEMINI_API_KEY:
         return []
-    sys_prompt = f"""오늘({now_dt.strftime('%Y-%m-%d')}) 기준 한국 교보문고 온라인 주간 베스트셀러 중 CBS 교양 토크 프로그램 〈이강민의 잡지사〉 결(역사·과학·인문·예술·식문화·의학·지정학)에 딱 맞는 실제 도서 16권을 Google 검색으로 확인해 JSON 배열만 출력하세요.
-[구성 & 제외]
+    sys_prompt = f"""오늘({now_dt.strftime('%Y-%m-%d')}) 기준 한국 교보문고 온라인 주간 베스트셀러 중 CBS 교양 토크 프로그램 〈이강민의 잡지사〉 결(역사·과학·인문·예술·식문화·의학·지정학)에 딱 맞는 실제 판매 도서 16권을 Google 검색으로 확인해 JSON 배열만 출력하세요.
+[절대 준수 규칙]
 - "역사·문화" 4권, "과학" 4권, "인문" 4권, "예술·교양" 4권
+- **title은 절대 요약·의역·축약하지 말고 교보문고에 실제 등록된 정식 도서명 원제 그대로** 정확히 적으세요!
 - 소설, 시집, 가벼운 에세이, 자기계발, 수험서, 자격증, 학습만화, 주식/부동산 재테크 책은 절대 제외
-- 반드시 실제로 교보문고에서 판매 중인 책만 정확히 적으세요 (없는 책 지어내기 금지).
+- 반드시 실제 교보문고 판매 도서만 적고, 13자리 ISBN(`isbn13`, 숫자 13자리)을 확인할 수 있으면 함께 적으세요.
 [JSON 형식]
 [
   {{
     "category": "역사·문화" | "과학" | "인문" | "예술·교양",
     "rank": 1,
-    "title": "정확한 도서명",
-    "author": "저자명 (한국 저자는 실명)",
-    "publisher": "출판사",
-    "jabjisaTopic": "잡지사 방송 주제 키워드 (예: 고려사, 양자컴퓨터, 로마 건축)",
+    "title": "교보문고 실제 정식 도서명 (원제 그대로, 요약 금지)",
+    "author": "정확한 저자명",
+    "publisher": "정확한 출판사명",
+    "isbn13": "978... (13자리 숫자, 모르면 빈 문자열)",
+    "jabjisaTopic": "잡지사 방송 주제 키워드",
     "broadcastAngle": "잡지사 방송에서 풀면 좋은 질문/앵글 1문장 (75자 이내)",
     "suggestedSlot": "예: 금 초대 (저자 섭외) / 화 박광일 / 수 곽재식 / 월 썬킴 / 격주 목 지웅배",
     "keywords": ["핵심키워드1", "핵심키워드2", "핵심키워드3"]
   }}
 ]
 JSON 배열 외 다른 설명 문장은 출력하지 마세요."""
-    raw = call_gemini_server(sys_prompt, {"task": "교보문고 주간 베스트셀러 잡지사 결 교양서 16권 검색", "date": now_dt.strftime("%Y-%m-%d")}, use_search=True)
+    raw = call_gemini_server(sys_prompt, {"task": "교보문고 주간 베스트셀러 정식 도서명·ISBN13 16권 검색", "date": now_dt.strftime("%Y-%m-%d")}, use_search=True)
     parsed = _extract_json_payload(raw)
     if not isinstance(parsed, list):
         return []
@@ -4305,32 +4515,37 @@ JSON 배열 외 다른 설명 문장은 출력하지 마세요."""
         cat = str(row.get("category") or "인문").strip()
         if cat not in ("역사·문화", "과학", "인문", "예술·교양"):
             cat = "인문"
+        isbn13 = re.sub(r"[^0-9]", "", str(row.get("isbn13") or ""))
+        if not re.fullmatch(r"97[89]\d{10}", isbn13):
+            isbn13 = ""
         angle = _clean_html_text(row.get("broadcastAngle") or row.get("summary") or "")[:120]
         out.append({
             "category": cat,
             "rank": int(row.get("rank") or 1),
-            "title": title[:72],
+            "title": title[:110],
             "author": _clean_book_author(row.get("author") or ""),
             "publisher": _clean_html_text(row.get("publisher") or "")[:30],
             "summary": angle,
-            "jabjisaTopic": _clean_html_text(row.get("jabjisaTopic") or "")[:32],
+            "jabjisaTopic": _clean_html_text(row.get("jabjisaTopic") or "")[:36],
             "broadcastAngle": angle,
             "suggestedSlot": _clean_html_text(row.get("suggestedSlot") or "")[:28],
             "keywords": [str(k).strip() for k in (row.get("keywords") or []) if str(k).strip() and len(str(k).strip()) >= 2][:4],
             "url": f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(title)}",
-            "coverUrl": "",
+            "coverUrl": f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{isbn13}.jpg" if isbn13 else "",
+            "isbn13": isbn13,
             "pubDate": "",
         })
     return out[:20]
 
 
 def fetch_kyobo_bestsellers(now_dt, known_own_guests, full_episodes, prev_kyobo=None):
-    """교보문고 주간 베스트셀러(잡지사 결: 역사·문화, 과학, 인문, 예술·교양) 수집 + 주제/앵글 가공 + 기출연 대조"""
+    """교보문고 주간 베스트셀러 수집 + 정식 원제목/실제 책 표지 사진 보강 + 기출연 대조"""
     prev_obj = prev_kyobo if isinstance(prev_kyobo, dict) else {}
     prev_books = prev_obj.get("books") if isinstance(prev_obj.get("books"), list) else []
     prev_at = prev_obj.get("updatedAt") or ""
+    prev_ver = int(prev_obj.get("schemaVersion") or 0)
 
-    if (not API_KEY) or (prev_books and _hours_since(prev_at, now_dt) < 12.0):
+    if (not API_KEY) or (prev_books and prev_ver >= 2 and _hours_since(prev_at, now_dt) < 12.0):
         books = prev_books
         source_used = prev_obj.get("source") or "교보문고 주간 베스트"
         updated_at = prev_at
@@ -4351,18 +4566,24 @@ def fetch_kyobo_bestsellers(now_dt, known_own_guests, full_episodes, prev_kyobo=
             curated = _curate_kyobo_with_gemini(raw_books, now_dt) if GEMINI_API_KEY else []
             books = curated if len(curated) >= 6 else raw_books[:18]
             if curated:
-                source_used = "교보문고 주간 베스트 · 잡지사 결 AI 선별"
+                source_used = "교보문고 주간 베스트 · 잡지사 결 선별"
         elif GEMINI_API_KEY:
-            log("  - 교보문고 직접 API 응답 없음 → Gemini 웹 검색으로 잡지사 결 베스트셀러 수집")
+            log("  - 교보문고 직접 API 응답 없음 → Gemini 검색 + 서점 원제/표지 검증으로 수집")
             books = _fetch_kyobo_via_gemini_search(now_dt)
             if books:
-                source_used = "교보문고 주간 베스트 (잡지사 결 선별)"
+                source_used = "교보문고 주간 베스트 (원제·표지 검증)"
         else:
             books = raw_books
 
-        if books:
+        # 정식 도서명 & 표지 사진 누락 도서는 교보·알라딘·Google Books로 보강
+        if books and API_KEY:
+            cover_ok = 0
+            for b in books:
+                _enrich_exact_book_metadata(b)
+                if b.get("coverUrl"):
+                    cover_ok += 1
+            log(f"  - 교보문고 베스트셀러 수집 완료: {len(books)}권 (표지 확보 {cover_ok}권 · {source_used})")
             updated_at = now_dt.isoformat()
-            log(f"  - 교보문고 잡지사 결 베스트셀러 수집 완료: {len(books)}권 ({source_used})")
         else:
             books = prev_books
             source_used = prev_obj.get("source") or "교보문고 주간 베스트"
@@ -4446,158 +4667,367 @@ def fetch_kyobo_bestsellers(now_dt, known_own_guests, full_episodes, prev_kyobo=
 
     return {
         "updatedAt": updated_at,
+        "schemaVersion": 2,
         "source": source_used,
         "books": enriched[:20],
     }
 
 
 # =========================================================================
-# TODAY'S SWEDEN NEWS (스웨덴 친화 방송 · 오늘의 스웨덴 1건 제목+링크)
+# DAUM CAFE REALTIME TOP 100 (매시간 갱신 인기글 100개 중 잡지사 결 5건 선별)
 # =========================================================================
-def _fetch_rss_items_generic(url, source_label, lang="sv", limit=8):
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
-                "Accept-Language": "sv-SE,sv;q=0.9,ko-KR;q=0.8,en;q=0.7",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=7) as res:
-            xml_text = res.read().decode("utf-8", "ignore")
-        items = re.findall(r"<item>(.*?)</item>", xml_text, re.S)
-        out = []
-        sv_skip_re = re.compile(
-            r"(fotboll|hockey|SHL|Allsvenskan|Premier League|Champions League|skjutning|mord|rån|börsen|aktier|väder\s*idag)",
-            re.IGNORECASE,
-        )
-        for it in items:
-            tm = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", it, re.S)
-            lm = re.search(r"<link>(.*?)</link>", it, re.S)
-            sm = re.search(r"<source[^>]*>(.*?)</source>", it, re.S)
-            title = re.sub(r"\s*-\s*[^-]+$", "", _clean_html_text(tm.group(1) if tm else "")).strip()
-            link = (lm.group(1) if lm else "").strip()
-            src = _clean_html_text(sm.group(1)) if sm else source_label
-            if not title or len(title) < 8 or not link:
-                continue
-            if TIMELINESS_EXCLUDE_RE.search(title) or ECONOMY_POLITICS_RE.search(title) or sv_skip_re.search(title):
-                continue
-            out.append({
-                "title": title[:110],
-                "url": link,
-                "source": src or source_label,
-                "lang": lang,
-            })
-            if len(out) >= limit:
-                break
-        return out
-    except Exception:
+DAUM_CAFE_EXCLUDE_RE = re.compile(
+    r"(아이돌|걸그룹|보이그룹|컴백|음방|팬싸|팬미팅|포카|콘서트\s*티켓|열애설|결혼\s*발표|이혼|임신\s*고백|출산|"
+    r"남친|여친|시댁|시어머니|시누이|며느리|소개팅|썸남|썸녀|전남친|전여친|불륜|바람피|결혼식\s*축의금|"
+    r"핫딜|쿠폰|최저가|공구|내돈내산|화장품\s*추천|향수\s*추천|코디|룩북|오오티디|"
+    r"예능\s*스포|드라마\s*스포|몇부작|시청률|방영\s*예정|캐스팅|주연\s*확정|"
+    r"KBO|프로야구|K리그|EPL|손흥민|이강인|김민재|오타니|류현진|호날두|메시|"
+    r"국회의원|대통령|여당|야당|탄핵|총선|대선|공천|지지율|정치인|주식\s*종목|코인|비트코인|아파트\s*청약|재건축)",
+    re.IGNORECASE,
+)
+
+
+def _extract_daum_items_from_json_blob(obj):
+    """다음 카페 JSON 응답 또는 HTML 내 embedded JSON에서 인기글 배열 재귀 추출"""
+    found = []
+
+    def walk(node):
+        if isinstance(node, list):
+            for x in node:
+                walk(x)
+        elif isinstance(node, dict):
+            title = node.get("title") or node.get("articleTitle") or node.get("subject") or ""
+            url = node.get("url") or node.get("articleUrl") or node.get("pcUrl") or node.get("mobileUrl") or ""
+            grp = node.get("grpcode") or node.get("cafeId") or ""
+            fld = node.get("fldid") or node.get("boardId") or ""
+            did = node.get("dataid") or node.get("articleId") or ""
+            if not url and grp and fld and did:
+                url = f"https://cafe.daum.net/{grp}/{fld}/{did}"
+            if isinstance(title, str) and len(title.strip()) >= 5 and isinstance(url, str) and "cafe.daum.net" in url:
+                cafe_nm = node.get("cafeName") or node.get("grpname") or node.get("cafeTitle") or ""
+                img = node.get("thumbnailUrl") or node.get("imageUrl") or node.get("thumbUrl") or node.get("repImage") or ""
+                if isinstance(img, dict):
+                    img = img.get("url") or img.get("src") or ""
+                rank = node.get("rank") or node.get("ranking") or 0
+                cmts = node.get("commentCount") or node.get("replyCount") or 0
+                found.append({
+                    "rank": int(rank) if str(rank).isdigit() else 0,
+                    "title": _clean_html_text(title)[:100],
+                    "cafeName": _clean_html_text(cafe_nm)[:30],
+                    "url": url.strip(),
+                    "imageUrl": str(img).strip() if str(img).startswith("http") else "",
+                    "commentCount": int(cmts) if str(cmts).isdigit() else 0,
+                })
+                return
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+
+    walk(obj)
+    return found
+
+
+def fetch_daum_cafe_top100():
+    """다음 카페 실시간 인기글 TOP 100 (https://top.cafe.daum.net/) 다중 엔드포인트 수집"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8",
+        "Referer": "https://top.cafe.daum.net/",
+    }
+    mobile_headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+        "Accept-Language": "ko-KR,ko;q=0.9",
+        "Referer": "https://m.cafe.daum.net/",
+    }
+    collected = []
+    seen_urls = set()
+
+    def push_item(it):
+        u = str(it.get("url") or "").strip()
+        t = _clean_html_text(it.get("title") or "")
+        if not u or not t or len(t) < 6 or u in seen_urls:
+            return
+        seen_urls.add(u)
+        collected.append({
+            "rank": int(it.get("rank") or (len(collected) + 1)),
+            "title": t[:100],
+            "cafeName": _clean_html_text(it.get("cafeName") or "")[:30],
+            "url": u,
+            "imageUrl": str(it.get("imageUrl") or "").strip(),
+            "commentCount": int(it.get("commentCount") or 0),
+        })
+
+    # 1) 모바일/웹 JSON API 엔드포인트 시도
+    api_urls = [
+        ("https://m.cafe.daum.net/api/v1/popular-articles?page=1&size=100", mobile_headers),
+        ("https://m.cafe.daum.net/api/v1/popular/articles?page=1&size=100", mobile_headers),
+        ("https://top.cafe.daum.net/api/v1/popular-articles?size=100", headers),
+    ]
+    for aurl, hdrs in api_urls:
+        try:
+            req = urllib.request.Request(aurl, headers={**hdrs, "Accept": "application/json, */*"})
+            with urllib.request.urlopen(req, timeout=6) as res:
+                raw = res.read().decode("utf-8", "ignore")
+            if raw.lstrip().startswith(("{", "[")):
+                data = json.loads(raw)
+                for it in _extract_daum_items_from_json_blob(data):
+                    push_item(it)
+                if len(collected) >= 20:
+                    return collected[:100]
+        except Exception:
+            continue
+
+    # 2) HTML 페이지(PC top.cafe.daum.net + 모바일 인기글) 스크래핑 (embedded JSON + 카드/리스트 파싱)
+    page_urls = [
+        ("https://top.cafe.daum.net/?t__nil_navi=cafehome", headers),
+        ("https://top.cafe.daum.net/", headers),
+        ("https://m.cafe.daum.net/popular", mobile_headers),
+    ]
+    for purl, hdrs in page_urls:
+        try:
+            req = urllib.request.Request(purl, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=8) as res:
+                page = res.read().decode("utf-8", "ignore")
+            # 2-a) Next.js / script JSON 데이터 탐색
+            for sm in re.finditer(r'<script[^>]*>(.*?)</script>', page, re.S):
+                sc = sm.group(1).strip()
+                if "cafe.daum.net" not in sc and "articleTitle" not in sc and "popularList" not in sc:
+                    continue
+                m_json = re.search(r'(\{.*"cafe\.daum\.net".*\}|\[.*"cafe\.daum\.net".*\])', sc, re.S)
+                if m_json:
+                    try:
+                        parsed = json.loads(m_json.group(1))
+                        for it in _extract_daum_items_from_json_blob(parsed):
+                            push_item(it)
+                    except Exception:
+                        pass
+            if len(collected) >= 20:
+                return collected[:100]
+
+            # 2-b) <li> 블록 또는 <a> 태그 직접 파싱
+            li_blocks = re.findall(r'<li[^>]*>(.*?)</li>', page, re.S)
+            for blk in li_blocks:
+                am = re.search(r'<a[^>]+href="(https?://(?:m\.)?cafe\.daum\.net/[^"\s]+/[^"\s]+/\d+[^"]*)"[^>]*>(.*?)</a>', blk, re.S)
+                if not am:
+                    continue
+                href = html.unescape(am.group(1)).strip()
+                inner_txt = _clean_html_text(am.group(2))
+                # 제목 span/strong 우선 추출
+                tm = re.search(r'<(?:strong|span|em)[^>]*class="[^"]*(?:tit|title|txt_detail)[^"]*"[^>]*>(.*?)</(?:strong|span|em)>', blk, re.S)
+                title = _clean_html_text(tm.group(1)) if tm else inner_txt
+                cm = re.search(r'class="[^"]*(?:cafe|sub|info|txt_sub)[^"]*"[^>]*>(.*?)</', blk, re.S)
+                cafe_nm = _clean_html_text(cm.group(1)) if cm else ""
+                im = re.search(r'<img[^>]+(?:data-src|src)="(https?://[^"]+)"', blk, re.S)
+                img_u = html.unescape(im.group(1)).strip() if im else ""
+                if img_u and re.search(r"(favicon|logo|icon|blank|noimg|default)", img_u, re.I):
+                    img_u = ""
+                push_item({"title": title, "cafeName": cafe_nm, "url": href, "imageUrl": img_u})
+            if len(collected) >= 15:
+                return collected[:100]
+        except Exception:
+            continue
+
+    return collected[:100]
+
+
+def curate_daum_cafe_with_gemini(raw_items, now_dt):
+    """다음 카페 인기글 100개 중 잡지사 방송/토크 소재로 쓸 만한 5건만 Gemini가 엄선"""
+    if not GEMINI_API_KEY or not raw_items:
         return []
+    filtered = [
+        it for it in raw_items
+        if not DAUM_CAFE_EXCLUDE_RE.search(f"{it.get('title') or ''} {it.get('cafeName') or ''}")
+        and not TIMELINESS_EXCLUDE_RE.search(it.get("title") or "")
+    ]
+    if not filtered:
+        return []
+    compact = [
+        {
+            "idx": i,
+            "rank": it.get("rank") or (i + 1),
+            "cafeName": it.get("cafeName") or "",
+            "title": it.get("title") or "",
+        }
+        for i, it in enumerate(filtered[:65])
+    ]
+    sys_prompt = """당신은 CBS 라디오·유튜브 교양 프로그램 〈이강민의 잡지사〉 기획 PD입니다.
+고정 편성: 월 썬킴(세계사) · 화 박광일(한국사) · 수 곽재식(과학) · 격주 목 지웅배(우주) · 금/격주 목 초대 게스트(인문·의학·식문화·예술).
+
+아래는 다음 카페 실시간 인기글 목록입니다.
+이 중 **〈이강민의 잡지사〉 40분 교양 토크나 코너 소재로 확장할 만한 흥미로운 글 최대 5건**을 엄선해 JSON 배열만 출력하세요.
+[절대 제외]
+- 연예인·아이돌 가십, 연애·결혼·시댁 하소연, 단순 웃긴 짤·밈, 혐오/갈등 유발, 정당 정치 싸움, 스포츠 결과, 쇼핑 핫딜
+[우선 선별]
+- 흥미로운 역사 비화·문화재·지명 유래, 일상 속 과학·의학·인체 궁금증, 식문화·디저트·음식 유래, 해외 문화 비교, 흥미로운 언어·사회 현상, 자연·동물 이야기
+[JSON 스키마]
+[
+  {
+    "idx": 원본 idx 정수,
+    "category": "생활·식문화" | "과학·의학" | "역사·인문" | "트렌드·문화" | "자연·지리",
+    "jabjisaAngle": "잡지사 방송에서 어떤 질문/배경지식으로 풀면 재미있을지 1줄 (75자 이내)",
+    "suggestedSlot": "예: 수 곽재식 / 화 박광일 / 월 썬킴 / 격주 목 지웅배 / 금 초대",
+    "keywords": ["핵심키워드1", "핵심키워드2"]
+  }
+]
+쓸 만한 글이 없으면 빈 배열 []만 출력하세요. JSON 외 다른 설명 금지."""
+
+    raw = call_gemini_server(sys_prompt, {"today": now_dt.strftime("%Y-%m-%d"), "posts": compact}, use_search=False)
+    parsed = _extract_json_payload(raw)
+    if not isinstance(parsed, list):
+        return []
+    out = []
+    used = set()
+    for row in parsed:
+        if not isinstance(row, dict):
+            continue
+        idx = row.get("idx")
+        if not isinstance(idx, int) or idx < 0 or idx >= len(filtered) or idx in used:
+            continue
+        used.add(idx)
+        orig = filtered[idx]
+        cat = str(row.get("category") or "트렌드·문화").strip()[:16]
+        angle = _clean_html_text(row.get("jabjisaAngle") or "")[:110]
+        slot = _clean_html_text(row.get("suggestedSlot") or "")[:28] or infer_timeliness_category_and_slot(orig["title"])[1]
+        kws = [str(k).strip() for k in (row.get("keywords") or []) if str(k).strip() and len(str(k).strip()) >= 2][:4]
+        out.append({
+            "rank": orig.get("rank") or (len(out) + 1),
+            "title": orig["title"],
+            "cafeName": orig.get("cafeName") or "다음 카페",
+            "category": cat,
+            "jabjisaAngle": angle,
+            "suggestedSlot": slot,
+            "keywords": kws,
+            "url": orig["url"],
+            "imageUrl": orig.get("imageUrl") or "",
+            "commentCount": int(orig.get("commentCount") or 0),
+        })
+        if len(out) >= 5:
+            break
+    return out
 
 
-def fetch_sweden_news_pick(now_dt, prev_sweden=None):
-    """스웨덴 친화 방송용 오늘의 스웨덴 뉴스 5건 선별 (한국 기사 + 스웨덴 현지 기사 번역)"""
-    prev_obj = prev_sweden if isinstance(prev_sweden, dict) else {}
+def _fetch_daum_cafe_via_gemini_search(now_dt):
+    """GitHub Actions 해외 IP에서 top.cafe.daum.net 직접 접근이 차단될 때 Gemini 웹 검색으로 인기 커뮤니티 교양 화제글 5건 보강"""
+    if not GEMINI_API_KEY:
+        return []
+    sys_prompt = f"""오늘({now_dt.strftime('%Y-%m-%d')}) 기준 한국 다음 카페 인기글(top.cafe.daum.net / 여성시대·도탁스·이종격투기·소울드레서·쭉빵 등)이나 국내 커뮤니티에서 화제가 되고 있는 글 중, CBS 교양 라디오 〈이강민의 잡지사〉(역사·과학·식문화·인문·생활사·자연·의학) 방송 소재로 쓸 만한 실제 화제글 최대 5건을 Google 검색으로 찾아 JSON 배열만 출력하세요.
+[절대 제외] 연예인·아이돌·연애·시댁·정치싸움·스포츠·쇼핑 핫딜
+[JSON 스키마]
+[
+  {{
+    "rank": 1,
+    "title": "실제 화제글 제목 (원제 유지)",
+    "cafeName": "출처 카페명 또는 커뮤니티명",
+    "category": "생활·식문화" | "과학·의학" | "역사·인문" | "트렌드·문화" | "자연·지리",
+    "jabjisaAngle": "잡지사 방송에서 풀면 흥미로울 앵글 1줄 (75자 이내)",
+    "suggestedSlot": "예: 수 곽재식 / 화 박광일 / 월 썬킴 / 금 초대",
+    "keywords": ["핵심키워드1", "핵심키워드2"],
+    "url": "https://실제URL (모르면 https://top.cafe.daum.net/?t__nil_navi=cafehome)"
+  }}
+]
+JSON 배열 외 다른 설명은 쓰지 마세요."""
+    raw = call_gemini_server(sys_prompt, {"date": now_dt.strftime("%Y-%m-%d"), "source": "https://top.cafe.daum.net/?t__nil_navi=cafehome"}, use_search=True)
+    parsed = _extract_json_payload(raw)
+    if not isinstance(parsed, list):
+        return []
+    out = []
+    for i, row in enumerate(parsed[:5], 1):
+        if not isinstance(row, dict):
+            continue
+        t = _clean_html_text(row.get("title") or "")
+        if not t or len(t) < 6 or DAUM_CAFE_EXCLUDE_RE.search(t):
+            continue
+        u = str(row.get("url") or "").strip()
+        if not u.startswith("http"):
+            u = "https://top.cafe.daum.net/?t__nil_navi=cafehome"
+        out.append({
+            "rank": int(row.get("rank") or i),
+            "title": t[:100],
+            "cafeName": _clean_html_text(row.get("cafeName") or "다음 카페")[:30],
+            "category": _clean_html_text(row.get("category") or "트렌드·문화")[:16],
+            "jabjisaAngle": _clean_html_text(row.get("jabjisaAngle") or "")[:110],
+            "suggestedSlot": _clean_html_text(row.get("suggestedSlot") or "수 곽재식 · 금 초대")[:28],
+            "keywords": [str(k).strip() for k in (row.get("keywords") or []) if str(k).strip() and len(str(k).strip()) >= 2][:4],
+            "url": u,
+            "imageUrl": "",
+            "commentCount": 0,
+        })
+    return out
+
+
+def fetch_daum_cafe_top_picks(now_dt, full_episodes, prev_daum=None):
+    """다음 카페 매시간 인기글 TOP 100에서 잡지사 결 소재 최대 5건 추출"""
+    prev_obj = prev_daum if isinstance(prev_daum, dict) else {}
     prev_items = prev_obj.get("items") if isinstance(prev_obj.get("items"), list) else []
     prev_at = prev_obj.get("updatedAt") or ""
-    if (not API_KEY) or (len(prev_items) >= 5 and _hours_since(prev_at, now_dt) < 6.0):
+
+    if (not API_KEY) or (prev_items and _hours_since(prev_at, now_dt) < 0.9):
         return prev_obj
 
-    cands = []
-    seen_norm = set()
+    raw_top100 = fetch_daum_cafe_top100()
+    picks = []
+    source_label = "다음 카페 실시간 인기글 TOP 100"
 
-    def add_c(title, url, source, lang):
-        t = _clean_html_text(title)
-        u = str(url or "").strip()
-        norm = re.sub(r"[^가-힣a-z0-9]", "", t.lower())[:22]
-        if not t or len(t) < 8 or not u or not norm or norm in seen_norm:
-            return
-        seen_norm.add(norm)
-        cands.append({"title": t[:110], "url": u, "source": source, "lang": lang})
+    if raw_top100:
+        log(f"  - 다음 카페 인기글 수집: {len(raw_top100)}건")
+        picks = curate_daum_cafe_with_gemini(raw_top100, now_dt)
+        if not picks:
+            # Gemini 미설정 시 잡지사 결 키워드 매칭 폴백
+            for it in raw_top100:
+                t = it.get("title") or ""
+                if DAUM_CAFE_EXCLUDE_RE.search(t) or TIMELINESS_EXCLUDE_RE.search(t):
+                    continue
+                if EDITORIAL_VIBE_SIGNAL_RE.search(t):
+                    cat, slot = infer_timeliness_category_and_slot(t)
+                    picks.append({
+                        "rank": it.get("rank") or (len(picks) + 1),
+                        "title": t,
+                        "cafeName": it.get("cafeName") or "다음 카페",
+                        "category": cat,
+                        "jabjisaAngle": "다음 카페 실시간 인기 교양 화제 · 배경지식 확장 검토",
+                        "suggestedSlot": slot,
+                        "keywords": [w for w in re.findall(r"[가-힣A-Za-z0-9]{2,10}", t) if not is_noise_term(w)][:3],
+                        "url": it["url"],
+                        "imageUrl": it.get("imageUrl") or "",
+                        "commentCount": int(it.get("commentCount") or 0),
+                    })
+                    if len(picks) >= 5:
+                        break
+    elif GEMINI_API_KEY:
+        log("  - 다음 카페 직접 HTML 응답 없음 → Gemini 검색으로 인기 커뮤니티 교양 화제 5건 보강")
+        picks = _fetch_daum_cafe_via_gemini_search(now_dt)
+        if picks:
+            source_label = "다음 카페 인기글 (검색 보강)"
 
-    # 1) 한국어 스웨덴 교양/사회/문화/과학/역사 기사
-    for r in fetch_google_news_rss("스웨덴 문화 OR 사회 OR 역사 OR 과학 OR 일상 OR 노벨 OR 복지", limit=10):
-        add_c(r["title"], r["url"], r["source"], "ko")
-    # 2) 스웨덴 공영방송 SVT Nyheter & Google News Sweden (현지어)
-    for r in _fetch_rss_items_generic("https://www.svt.se/nyheter/rss.xml", "SVT Nyheter", lang="sv", limit=10):
-        add_c(r["title"], r["url"], r["source"], "sv")
-    for r in _fetch_rss_items_generic("https://news.google.com/rss?hl=sv&gl=SE&ceid=SE:sv", "Google News SE", lang="sv", limit=10):
-        add_c(r["title"], r["url"], r["source"], "sv")
-
-    if not cands:
+    if not picks:
         return prev_obj
 
-    picked_items = []
-    if GEMINI_API_KEY:
-        compact = [{"idx": i, "lang": c["lang"], "source": c["source"], "title": c["title"]} for i, c in enumerate(cands[:28])]
-        sys_prompt = """당신은 스웨덴 친화 교양 라디오 〈이강민의 잡지사〉 기획 PD입니다.
-아래 스웨덴 관련 기사 후보(한국어 + 스웨덴어) 중에서 오늘 브리핑에서 참고하기 좋은 흥미롭고 교양미 있는 기사 **정확히 5건**을 고르세요.
-[제외] 단순 범죄·총격 사건, 스포츠 경기 결과, 단순 주식/환율 시황, 중복 주제
-[규칙]
-- 스웨덴어 기사(lang="sv")는 자연스럽고 깔끔한 한국어 기사 제목(42자 이내)으로 정확히 번역하세요.
-- 한국어 기사(lang="ko")는 원제 핵심을 살려 깔끔하게 다듬으세요.
-- 한국 기사 + 스웨덴 현지 기사가 골고루 섞이면 좋습니다.
-- 반드시 아래 JSON 배열(길이 5)만 출력하세요:
-[
-  {"idx": 0, "koTitle": "자연스러운 한국어 제목"}
-]"""
-        raw = call_gemini_server(sys_prompt, {"today": now_dt.strftime("%Y-%m-%d"), "candidates": compact}, use_search=False)
-        parsed = _extract_json_payload(raw)
-        if isinstance(parsed, list):
-            used = set()
-            for row in parsed:
-                if not isinstance(row, dict):
-                    continue
-                idx = row.get("idx")
-                if not isinstance(idx, int) or idx < 0 or idx >= len(cands) or idx in used:
-                    continue
-                used.add(idx)
-                chosen = cands[idx]
-                ko_title = _clean_html_text(row.get("koTitle") or chosen["title"])[:90]
-                picked_items.append({
-                    "title": ko_title,
-                    "originalTitle": chosen["title"] if chosen["lang"] != "ko" else "",
-                    "url": chosen["url"],
-                    "source": f"{chosen['source']} (번역)" if chosen["lang"] == "sv" else chosen["source"],
-                    "lang": chosen["lang"],
-                    "publishedDate": now_dt.strftime("%Y-%m-%d"),
+    # 잡지사 역대 방송(1,117편+) 대조 및 누락 썸네일 보강
+    for p in picks:
+        if not p.get("imageUrl") and p.get("url") and "top.cafe.daum.net" not in p["url"]:
+            p["imageUrl"] = _fetch_article_og_image(p["url"])
+        hits = []
+        for ep in (full_episodes or []):
+            hay = f"{ep.get('topic') or ''} {ep.get('title') or ''}".lower()
+            if any(kw.lower() in hay for kw in (p.get("keywords") or []) if len(kw) >= 2 and kw.lower() not in BROAD_CATEGORY_TERMS):
+                hits.append({
+                    "videoId": ep.get("video_id") or "",
+                    "episodeNo": ep.get("episode_no"),
+                    "broadcastDate": ep.get("broadcast_date") or "",
+                    "guest": ep.get("guest") or "",
+                    "topic": ep.get("topic") or "",
+                    "title": ep.get("title") or "",
                 })
-                if len(picked_items) >= 5:
+                if len(hits) >= 2:
                     break
+        p["relatedOwnEpisodes"] = hits
 
-    # 부족하면 후보에서 보충 (한국어 우선)
-    if len(picked_items) < 5:
-        used_urls = {x["url"] for x in picked_items}
-        ordered = [c for c in cands if c["lang"] == "ko"] + [c for c in cands if c["lang"] != "ko"]
-        for c in ordered:
-            if c["url"] in used_urls:
-                continue
-            used_urls.add(c["url"])
-            picked_items.append({
-                "title": c["title"][:90],
-                "originalTitle": c["title"] if c["lang"] != "ko" else "",
-                "url": c["url"],
-                "source": c["source"],
-                "lang": c["lang"],
-                "publishedDate": now_dt.strftime("%Y-%m-%d"),
-            })
-            if len(picked_items) >= 5:
-                break
-
-    if not picked_items:
-        return prev_obj
-
-    log(f"  - 오늘의 스웨덴 뉴스 선별 완료: {len(picked_items)}건")
-    first = picked_items[0]
+    log(f"  - 다음 카페 잡지사 추천 선별 완료: {len(picks)}건 ({source_label})")
     return {
-        "title": first["title"],
-        "originalTitle": first.get("originalTitle") or "",
-        "url": first["url"],
-        "source": first["source"],
-        "lang": first["lang"],
-        "publishedDate": now_dt.strftime("%Y-%m-%d"),
         "updatedAt": now_dt.isoformat(),
-        "items": picked_items[:5],
+        "source": source_label,
+        "scannedCount": len(raw_top100),
+        "items": picks[:5],
     }
 
 # =========================================================================
@@ -4609,21 +5039,21 @@ REGULAR_PANELISTS = [
         "slot": "월 · 세계사",
         "searchQuery": "썬킴",
         "matchAliases": ["썬킴"],
-        "personalChannelHints": ["썬킴", "거침없는"],
+        "personalChannelHints": [],
     },
     {
         "name": "박광일",
         "slot": "화 · 한국사",
         "searchQuery": "박광일 역사",
         "matchAliases": ["박광일"],
-        "personalChannelHints": ["박광일", "여행이야기"],
+        "personalChannelHints": [],
     },
     {
         "name": "곽재식",
         "slot": "수 · 과학",
         "searchQuery": "곽재식",
         "matchAliases": ["곽재식"],
-        "personalChannelHints": ["곽재식"],
+        "personalChannelHints": [],
     },
     {
         "name": "지웅배",
@@ -4757,9 +5187,11 @@ def fetch_regular_panel_activity(archive_map, schedule_data, now_dt, channels=No
         re_canon = extract_canonical_topics(it.get("title") or "", [], [], desc=it.get("summary") or "")
         re_kws = extract_topic_keywords(it.get("title") or "", [], [], guests=[it.get("panelist") or ""], channel_name=cname, desc=it.get("summary") or "")
         new_topic = choose_best_primary_topic(it.get("title") or "", re_canon, re_kws)
+        p_hints = next((p["personalChannelHints"] for p in REGULAR_PANELISTS if p["name"] == (it.get("panelist") or "")), [])
+        is_pers_recalc = any(h in cname for h in p_hints)
         pk = (it.get("panelist") or "", it.get("videoId") or "")
         if pk[0] and pk[1]:
-            by_key[pk] = {**it, "topic": new_topic or it.get("topic") or ""}
+            by_key[pk] = {**it, "isPersonalChannel": is_pers_recalc, "topic": new_topic or it.get("topic") or ""}
 
     # 1) 이미 수집된 타채널 모니터 archive_map에서 고정 출연자 출연분 즉시 추출 (API 0유닛, 검증 완료 채널)
     for r in (archive_map or {}).values():
@@ -4811,7 +5243,7 @@ def fetch_regular_panel_activity(archive_map, schedule_data, now_dt, channels=No
         (not prev_search_at)
         or (_hours_since(prev_search_at, now_dt) >= 12.0)
         or (len(by_key) < 4)
-        or (int(prev_obj.get("filterVersion") or 0) < 2)
+        or (int(prev_obj.get("filterVersion") or 0) < 3)
     )
     last_search_at = prev_search_at
 
@@ -4965,7 +5397,7 @@ def fetch_regular_panel_activity(archive_map, schedule_data, now_dt, channels=No
     return {
         "updatedAt": now_dt.isoformat(),
         "lastSearchAt": last_search_at,
-        "filterVersion": 2,
+        "filterVersion": 3,
         "items": final_items[:48],
     }
 
@@ -6459,7 +6891,7 @@ def build_analytics(
     last_discovery_at="",
     last_backfill_date="",
     prev_kyobo_bestsellers=None,
-    prev_sweden_news=None,
+    prev_daum_cafe=None,
     prev_radio_closing=None,
     prev_guest_profiles=None,
     prev_panel_activity=None,
@@ -6969,7 +7401,7 @@ def build_analytics(
         full_episodes=full_episodes,
         prev_kyobo=prev_kyobo_bestsellers,
     )
-    sweden_news = fetch_sweden_news_pick(now_dt, prev_sweden=prev_sweden_news)
+    daum_cafe_picks = fetch_daum_cafe_top_picks(now_dt, full_episodes, prev_daum=prev_daum_cafe)
     radio_closing_notes = build_radio_closing_notes(schedule_data, now_dt, prev_closing=prev_radio_closing)
     guest_profiles = enrich_guest_profiles(
         untapped_guests,
@@ -7032,214 +7464,7 @@ def build_analytics(
         ev["coveredEpisodes"] = related_eps
 
 
-    # =========================================================================
-    # SHORTS RECOMMENDATIONS (디데이 기념일 제외 · ① 요즘 유행 편승 구작 역주행 + ② 최근 업로드 본편 쇼츠 컷)
-    # =========================================================================
-    hot_concrete_topics = [t["label"] for t in high_topics[:12]]
-    rt_labels = [t["label"] for t in (realtime_trends_top5 or []) if t.get("label")]
-    brk_topics = [r.get("primaryTopic") for r in (breakout_top or [])[:10] if r.get("primaryTopic") and not is_noise_term(r.get("primaryTopic"))]
-    trend_topic_pool = list(dict.fromkeys(rt_labels + hot_concrete_topics + brk_topics))
-
-    live_news_signals = []
-    for lt in (live_timeliness or []):
-        kws = [k for k in (lt.get("keywords") or []) if len(k) >= 2 and k.lower() not in BROAD_CATEGORY_TERMS and not is_noise_term(k)]
-        if kws:
-            live_news_signals.append({
-                "title": (lt.get("title") or "").split("·")[0].strip()[:26],
-                "keywords": kws[:4],
-            })
-
-    own_desc_map = {r["videoId"]: r for r in own_recs if r.get("videoId")}
-
-    # ① 요즘 유행 편승 · 구작 역주행 쇼츠 후보 (own_recs + 전체 1,117편 episodes.json 통합 탐색)
-    candidate_old_map = {}
-    for r in own_recs:
-        vid = r.get("videoId") or ""
-        if not vid or int(r.get("durationSec") or 0) < 300:
-            continue
-        pdate = r.get("publishedDate") or ""
-        try:
-            age_days = (now_dt.date() - datetime.strptime(pdate, "%Y-%m-%d").date()).days
-        except Exception:
-            age_days = 0
-        if age_days < 21:
-            continue
-        candidate_old_map[vid] = {
-            "videoId": vid,
-            "title": r.get("title") or "",
-            "topic": (r.get("primaryTopic") or ""),
-            "publishedDate": pdate,
-            "ageDays": age_days,
-            "duration": r.get("duration") or "",
-            "viewCount": int(r.get("viewCount") or 0),
-            "breakoutRatio": float(r.get("breakoutRatio") or 1.0),
-            "guests": r.get("guests") or [],
-            "canonicalTopics": r.get("canonicalTopics") or [],
-            "keywords": list(r.get("hashtags") or []) + list(r.get("keywords") or []),
-            "chapters": extract_chapters_from_desc(r.get("rawDescription") or "")[:6],
-            "episodeNo": None,
-        }
-
-    for ep in (full_episodes or []):
-        vid = ep.get("video_id") or ""
-        if not vid:
-            continue
-        pdate = ep.get("broadcast_date") or ep.get("published_at") or ""
-        try:
-            age_days = (now_dt.date() - datetime.strptime(pdate[:10], "%Y-%m-%d").date()).days
-        except Exception:
-            age_days = 90
-        if age_days < 21:
-            continue
-        if vid in candidate_old_map:
-            candidate_old_map[vid]["episodeNo"] = ep.get("episode_no")
-            if not candidate_old_map[vid]["topic"] and ep.get("topic"):
-                candidate_old_map[vid]["topic"] = ep.get("topic")
-            if not candidate_old_map[vid]["guests"] and ep.get("guest"):
-                candidate_old_map[vid]["guests"] = [g.strip() for g in str(ep.get("guest")).split(",") if g.strip()]
-            continue
-        sec_ep = int(ep.get("duration_sec") or 0)
-        if 0 < sec_ep < 300:
-            continue
-        candidate_old_map[vid] = {
-            "videoId": vid,
-            "title": ep.get("title") or "",
-            "topic": ep.get("topic") or "",
-            "publishedDate": pdate[:10],
-            "ageDays": age_days,
-            "duration": format_duration(sec_ep) if sec_ep else "",
-            "viewCount": int(ep.get("view_count") or 0),
-            "breakoutRatio": 1.0,
-            "guests": [g.strip() for g in str(ep.get("guest") or "").split(",") if g.strip()],
-            "canonicalTopics": extract_canonical_topics(ep.get("title") or "", ep.get("keywords") or [], [], desc=ep.get("topic") or ""),
-            "keywords": list(ep.get("keywords") or []) + ([ep.get("topic")] if ep.get("topic") else []),
-            "chapters": [],
-            "episodeNo": ep.get("episode_no"),
-        }
-
-    trend_riding_shorts = []
-    for item in candidate_old_map.values():
-        title_str = item["title"]
-        topic_str = item["topic"]
-        search_hay = f"{title_str} {topic_str} {' '.join(item['keywords'])}"
-        own_canon = set(item["canonicalTopics"])
-        reasons = []
-        matched_topics = []
-        score = 0.0
-
-        # A) 타채널 급상승·요즘 먹히는 교양 주제 편승 매칭
-        hot_hits = []
-        for ht in trend_topic_pool:
-            if ht in own_canon:
-                hot_hits.append(ht)
-            else:
-                for part in re.split(r"[·:/]", ht):
-                    p = part.strip()
-                    if len(p) >= 2 and p.lower() not in BROAD_CATEGORY_TERMS and match_keyword_boundary(p, f"{title_str} {topic_str}"):
-                        hot_hits.append(ht)
-                        break
-        hot_hits = list(dict.fromkeys(hot_hits))
-        if hot_hits:
-            score += len(hot_hits) * 38
-            reasons.append(f"🔥 타채널 유행 편승 ({', '.join(hot_hits[:2])})")
-            matched_topics.extend(hot_hits[:2])
-
-        # B) 오늘 실시간 화제 뉴스 연관 매칭
-        for ns in live_news_signals:
-            hits_ns = [kw for kw in ns["keywords"] if match_keyword_boundary(kw, f"{title_str} {topic_str}")]
-            if hits_ns:
-                score += 32
-                reasons.append(f"📰 실시간 화제 연관 ({ns['title']})")
-                matched_topics.extend(hits_ns[:2])
-                break
-
-        if reasons:
-            vc = int(item["viewCount"] or 0)
-            br = float(item["breakoutRatio"] or 1.0)
-            ch_bonus = 10 if len(item["chapters"]) >= 2 else 0
-            score += min(br, 3.5) * 10 + min(vc / 60000.0, 22.0) + ch_bonus
-            trend_riding_shorts.append({
-                "videoId": item["videoId"],
-                "episodeNo": item["episodeNo"],
-                "title": item["title"],
-                "topic": item["topic"],
-                "publishedDate": item["publishedDate"],
-                "ageDays": item["ageDays"],
-                "duration": item["duration"],
-                "viewCount": vc,
-                "breakoutRatio": br,
-                "guests": item["guests"],
-                "matchedTopics": list(dict.fromkeys(matched_topics))[:3],
-                "reasons": reasons[:2],
-                "chapters": item["chapters"][:5],
-                "_score": score,
-            })
-
-    trend_riding_shorts.sort(key=lambda x: x["_score"], reverse=True)
-    for item in trend_riding_shorts:
-        item.pop("_score", None)
-    trend_riding_shorts = trend_riding_shorts[:14]
-
-    # ② 잡지사 최근 업로드 본편 중 쇼츠로 뽑기 좋은 영상 추천 (최근 45일, 10분+ 본편)
-    d_45_own = (now_dt - timedelta(days=45)).strftime("%Y-%m-%d")
-    recent_own_shorts_picks = []
-    recent_own_pool = [
-        r for r in own_recs
-        if (r.get("publishedDate") or "") >= d_45_own
-        and int(r.get("durationSec") or 0) >= 600
-        and not SHORTS_RE.search(r.get("title") or "")
-    ]
-    if len(recent_own_pool) < 6:
-        recent_own_pool = [
-            r for r in sorted(own_recs, key=lambda x: x.get("publishedDate") or "", reverse=True)
-            if int(r.get("durationSec") or 0) >= 600 and not SHORTS_RE.search(r.get("title") or "")
-        ][:12]
-
-    for r in recent_own_pool:
-        chs = extract_chapters_from_desc(r.get("rawDescription") or "")
-        vc = int(r.get("viewCount") or 0)
-        br = float(r.get("breakoutRatio") or 1.0)
-        pdate = r.get("publishedDate") or ""
-        try:
-            age_d = max(0, (now_dt.date() - datetime.strptime(pdate, "%Y-%m-%d").date()).days)
-        except Exception:
-            age_d = 14
-        pick_reasons = []
-        if age_d <= 7:
-            pick_reasons.append("🆕 최신 업로드 (7일 이내)")
-        if br >= 1.2:
-            pick_reasons.append(f"📈 평소 대비 {br:.1f}배 반응")
-        elif vc >= 150000:
-            pick_reasons.append(f"👀 조회 {format_compact_num(vc)} 인기 본편")
-        if len(chs) >= 3:
-            pick_reasons.append(f"✂️ 챕터 {len(chs)}개 바로 컷 가능")
-        if not pick_reasons:
-            pick_reasons.append("🎙️ 최근 본편 쇼츠 파생 추천")
-
-        recency_bonus = 25 if age_d <= 7 else (15 if age_d <= 14 else 5)
-        score = recency_bonus + min(br, 3.0) * 18 + min(vc / 30000.0, 20.0) + min(len(chs), 6) * 3
-        recent_own_shorts_picks.append({
-            "videoId": r["videoId"],
-            "title": r["title"],
-            "publishedDate": pdate,
-            "ageDays": age_d,
-            "duration": r.get("duration") or "",
-            "viewCount": vc,
-            "breakoutRatio": br,
-            "guests": r.get("guests") or [],
-            "primaryTopic": r.get("primaryTopic") or "",
-            "chapters": chs[:6],
-            "reasons": pick_reasons[:2],
-            "summary": _summarize_video_snippet(r.get("title") or "", r.get("rawDescription") or "", chs),
-            "_score": score,
-        })
-
-    recent_own_shorts_picks.sort(key=lambda x: (x["_score"], x["publishedDate"]), reverse=True)
-    for item in recent_own_shorts_picks:
-        item.pop("_score", None)
-    recent_own_shorts_picks = recent_own_shorts_picks[:12]
-
-    repackage_list = trend_riding_shorts
+    repackage_list = []
 
     viewer_questions = []
     seen_q = set()
@@ -7345,10 +7570,6 @@ def build_analytics(
         },
         "guestProfiles": guest_profiles,
         "repackageRecommendations": repackage_list[:14],
-        "shortsRecommendations": {
-            "trendRiding": trend_riding_shorts,
-            "recentUploads": recent_own_shorts_picks,
-        },
         "regularPanelActivity": regular_panel_activity,
         "ownShortsIndex": [{
             "videoId": r["videoId"],
@@ -7364,7 +7585,7 @@ def build_analytics(
         "upcomingEvents": upcoming_events,
         "liveTimeliness": live_timeliness,
         "kyoboBestsellers": kyobo_bestsellers,
-        "swedenNews": sweden_news,
+        "daumCafePicks": daum_cafe_picks,
         "radioClosingNotes": radio_closing_notes,
         "meetingNotesSync": {"url": _mn_url, "text": _mn_text[:8000], "syncedAt": now_iso if _mn_text else ""},
         "hypePicks": (hype_picks or [{
@@ -7853,7 +8074,7 @@ def main():
     prev_topic_ranks = {}
     prev_ai_briefings = {}
     prev_kyobo_bestsellers = {}
-    prev_sweden_news = {}
+    prev_daum_cafe = {}
     prev_radio_closing = []
     prev_guest_profiles = {}
     prev_panel_activity = {}
@@ -7875,7 +8096,7 @@ def main():
                     prev_topic_ranks = ((prev.get("trends") or {}).get("topicRanksMap")) or {}
                     prev_ai_briefings = prev.get("aiBriefings") if isinstance(prev.get("aiBriefings"), dict) else {}
                     prev_kyobo_bestsellers = prev.get("kyoboBestsellers") if isinstance(prev.get("kyoboBestsellers"), dict) else {}
-                    prev_sweden_news = prev.get("swedenNews") if isinstance(prev.get("swedenNews"), dict) else {}
+                    prev_daum_cafe = prev.get("daumCafePicks") if isinstance(prev.get("daumCafePicks"), dict) else {}
                     prev_radio_closing = prev.get("radioClosingNotes") if isinstance(prev.get("radioClosingNotes"), list) else []
                     prev_guest_profiles = prev.get("guestProfiles") if isinstance(prev.get("guestProfiles"), dict) else {}
                     prev_panel_activity = prev.get("regularPanelActivity") if isinstance(prev.get("regularPanelActivity"), dict) else {}
@@ -8053,7 +8274,7 @@ def main():
             last_discovery_at=last_discovery_at,
             last_backfill_date=last_backfill_date,
             prev_kyobo_bestsellers=prev_kyobo_bestsellers,
-            prev_sweden_news=prev_sweden_news,
+            prev_daum_cafe=prev_daum_cafe,
             prev_radio_closing=prev_radio_closing,
             prev_guest_profiles=prev_guest_profiles,
             prev_panel_activity=prev_panel_activity,

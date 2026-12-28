@@ -2015,8 +2015,8 @@
       if (dcListEl) {
         const resolveDaumPostUrl = (it) => {
           const u = String(it?.url || '').trim();
-          const isHome = !u || !/^https?:\/\//i.test(u) || /top\.cafe\.daum\.net/i.test(u) || /^https?:\/\/(?:m\.)?cafe\.daum\.net\/?(?:\?.*)?$/i.test(u);
-          if (!isHome) return u;
+          const isVerifiedLive = it?.urlVerified === true && /^https?:\/\//i.test(u) && !/top\.cafe\.daum\.net|wrongcafe/i.test(u);
+          if (isVerifiedLive) return u;
           const q = `${it?.title || ''}${it?.cafeName && it.cafeName !== '다음 카페' ? ' ' + it.cafeName : ''}`.trim();
           return `https://search.daum.net/search?w=cafe&q=${encodeURIComponent(q)}`;
         };
@@ -6674,15 +6674,16 @@ Google 검색을 활용해 실제로 참고할 만한 유튜브 다큐/강의/�
         const angle = (b.broadcastAngle || b.summary || '').trim();
         const relEps = Array.isArray(b.relatedOwnEpisodes) ? b.relatedOwnEpisodes : [];
         const pitchSeed = `${topic} (참고 도서: ${b.title}${b.author ? ' · ' + b.author : ''})`;
-        const isbnClean = String(b.isbn13 || '').replace(/[^0-9]/g, '');
+        const isbnClean = (b.isbnVerified === true ? String(b.isbn13 || '').replace(/[^0-9]/g, '') : '');
         const coreTitle = String(b.title || '').split(/\s*[:：]\s*|\s+-\s+/)[0].replace(/\s*\([^)]{2,40}\)\s*$/, '').trim();
         const rawBookUrl = String(b.url || '').trim();
-        const bookUrl = rawBookUrl.includes('product.kyobobook.co.kr/detail/')
+        const isVerifiedUrl = b.urlVerified === true && /^https?:\/\//i.test(rawBookUrl);
+        const bookUrl = isVerifiedUrl
           ? rawBookUrl
           : (isbnClean.length === 13
-            ? `https://search.kyobobook.co.kr/search?keyword=${isbnClean}`
-            : `https://search.kyobobook.co.kr/search?keyword=${encodeURIComponent(`${coreTitle} ${b.primaryAuthor || ''}`.trim())}`);
-        const primaryCover = b.coverUrl || (isbnClean.length === 13 ? `https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/${isbnClean}.jpg` : '') || b.fallbackCoverUrl || '';
+            ? `https://search.kyobobook.co.kr/search?keyword=${isbnClean}&gbCode=KOR&target=kyobo`
+            : `https://search.kyobobook.co.kr/search?keyword=${encodeURIComponent(coreTitle)}&gbCode=KOR&target=kyobo`);
+        const primaryCover = (b.urlVerified === true || b.isbnVerified === true ? b.coverUrl : '') || (isbnClean.length === 13 ? `https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/${isbnClean}.jpg` : '') || b.fallbackCoverUrl || '';
         const fbCover = b.fallbackCoverUrl && b.fallbackCoverUrl !== primaryCover ? b.fallbackCoverUrl : '';
 
         return `

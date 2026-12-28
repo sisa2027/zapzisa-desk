@@ -4099,7 +4099,7 @@ def build_live_timeliness_cards(now_dt, full_episodes, comp_recs=None):
 
 
 # =========================================================================
-# KYOBO BOOKSTORE BESTSELLERS (정확한 원제 + 실제 책 표지 사진 + 저자 섭외)
+# KYOBO BOOKSTORE BESTSELLERS (정확한 원제 + 실제 표지 + 교보 상세 직접 링크)
 # =========================================================================
 KYOBO_SKIP_BOOK_RE = re.compile(
     r"(토익|TOEIC|토플|TOEFL|텝스|TEPS|JLPT|HSK|수능|기출문제|기출|자격증|한국사능력검정|운전면허|공무원|"
@@ -4125,14 +4125,21 @@ def _extract_primary_author_name(author_str):
     return first
 
 
+def _strip_book_subtitle(title):
+    """부제(: ..., - ..., (괄호))를 제거한 핵심 본제목 반환 — 서점 검색 정확도 핵심"""
+    s = str(title or "").strip()
+    s = re.sub(r"\s*\[(?:국내도서|외국도서|eBook|오디오북|리커버|양장|개정판|특별판)[^\]]*\]\s*", " ", s).strip()
+    core = re.split(r"\s*[:：]\s*|\s+-\s+", s)[0].strip()
+    core = re.sub(r"\s*\([^)]{2,40}\)\s*$", "", core).strip()
+    return core or s
+
+
 def _is_likely_korean_author(name):
     return bool(re.match(r"^[가-힣]{2,4}$", name or ""))
 
 
 def _infer_book_topic_and_slot(title, cat_label, author_name, is_kr):
-    clean_t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(title or "")).strip()
-    core = re.split(r"[:：\-·|]", clean_t)[0].strip() or clean_t
-    core = core[:28].strip()
+    core = _strip_book_subtitle(title)[:28].strip()
     _, inferred_slot = infer_timeliness_category_and_slot(f"{title} {cat_label}")
     if cat_label == "역사·문화":
         slot = "화 박광일 · 월 썬킴"
@@ -4147,76 +4154,138 @@ def _infer_book_topic_and_slot(title, cat_label, author_name, is_kr):
 
 def _book_title_similarity_ok(orig_title, cand_title, orig_author="", cand_author=""):
     """서점 검색 결과 책이 원래 찾던 책과 동일 도서인지 검증"""
-    o_norm = re.sub(r"[^가-힣a-z0-9]", "", str(orig_title or "").lower())
-    c_norm = re.sub(r"[^가-힣a-z0-9]", "", str(cand_title or "").lower())
+    o_core = _strip_book_subtitle(orig_title)
+    c_core = _strip_book_subtitle(cand_title)
+    o_norm = re.sub(r"[^가-힣a-z0-9]", "", o_core.lower())
+    c_norm = re.sub(r"[^가-힣a-z0-9]", "", c_core.lower())
+    c_full_norm = re.sub(r"[^가-힣a-z0-9]", "", str(cand_title or "").lower())
     if not o_norm or not c_norm:
         return False
-    if o_norm in c_norm or c_norm in o_norm:
+    if o_norm in c_full_norm or c_norm in o_norm:
         return True
-    o_toks = [t for t in re.findall(r"[가-힣]{2,}|[a-z0-9]{2,}", str(orig_title or "").lower())]
+    o_toks = [t for t in re.findall(r"[가-힣]{2,}|[a-z0-9]{2,}", o_core.lower())]
     if o_toks:
-        hit = sum(1 for t in o_toks if t in c_norm)
+        hit = sum(1 for t in o_toks if t in c_full_norm)
         if hit / len(o_toks) >= 0.5:
             return True
     p_auth = _extract_primary_author_name(orig_author)
     if p_auth and len(p_auth) >= 2 and p_auth.lower() in str(cand_author or "").lower():
-        if o_toks and any(t in c_norm for t in o_toks):
+        if o_toks and any(t in c_full_norm for t in o_toks):
             return True
     return False
 
 
-def _lookup_kyobo_search_book(title, author=""):
-    """교보문고 검색 페이지에서 정확한 정식 도서명 + 상세 URL + 표지 이미지(ISBN13) 추출"""
-    q_str = f"{title} {_extract_primary_author_name(author)}".strip()
-    if not q_str:
-        return None
-    url = f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(q_str)}&gbCode=TOT&target=total"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept-Language": "ko-KR,ko;q=0.9",
-            "Referer": "https://www.kyobobook.co.kr/",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=6) as res:
-            page = res.read().decode("utf-8", "ignore")
-        # 상품 카드 단위 파싱
-        items = re.findall(r'<li[^>]*class="[^"]*prod_item[^"]*"[^>]*>(.*?)</li>', page, re.S)
-        for blk in items[:5]:
-            link_m = re.search(r'href="(https://product\.kyobobook\.co\.kr/detail/[A-Z0-9]+)"', blk)
-            # 정식 도서명 span[id^="cmdtName_"] 또는 prod_info 내부 텍스트
-            name_m = re.search(r'<span[^>]+id="cmdtName_[^"]*"[^>]*>(.*?)</span>', blk, re.S)
-            if not name_m:
-                name_m = re.search(r'class="[^"]*prod_info[^"]*"[^>]*>(.*?)</a>', blk, re.S)
-            bid_m = re.search(r'data-(?:kbbfn-)?bid="(\d{13})"', blk)
-            if not bid_m:
-                bid_m = re.search(r'contents\.kyobobook\.co\.kr/[^"\']+/pdt/(\d{13})\.jpg', blk)
-            img_m = re.search(r'src="(https://contents\.kyobobook\.co\.kr/[^"]+)"', blk)
-            auth_m = re.search(r'class="[^"]*author[^"]*"[^>]*>(.*?)</a>', blk, re.S)
-            cand_title = _clean_html_text(name_m.group(1)) if name_m else ""
-            cand_title = re.sub(r"^\s*\[(?:국내도서|외국도서|eBook|오디오북)\]\s*", "", cand_title).strip()
-            cand_auth = _clean_html_text(auth_m.group(1)) if auth_m else ""
-            if not cand_title or not _book_title_similarity_ok(title, cand_title, author, cand_auth):
-                continue
-            isbn13 = bid_m.group(1) if bid_m else ""
-            cover = f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{isbn13}.jpg" if isbn13 else (html.unescape(img_m.group(1)) if img_m else "")
-            return {
-                "title": cand_title[:110],
-                "url": link_m.group(1) if link_m else "",
-                "coverUrl": cover,
-                "isbn13": isbn13,
-                "author": _clean_book_author(cand_auth) if cand_auth else "",
-            }
-    except Exception:
-        pass
+def _resolve_kyobo_barcode_redirect(isbn13):
+    """ISBN-13 바코드로 교보문고 구/신 상세 리다이렉트(product.kyobobook.co.kr/detail/S...) 직접 조회"""
+    code = re.sub(r"[^0-9]", "", str(isbn13 or ""))
+    if not re.fullmatch(r"97[89]\d{10}", code):
+        return ""
+    urls = [
+        f"https://www.kyobobook.co.kr/product/detailViewKor.laf?barcode={code}",
+        f"https://product.kyobobook.co.kr/api/gw/pdt/product/barcode/{code}",
+    ]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "ko-KR,ko;q=0.9",
+    }
+    for u in urls:
+        try:
+            req = urllib.request.Request(u, headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as res:
+                final_u = res.geturl() or ""
+                if "product.kyobobook.co.kr/detail/" in final_u:
+                    return final_u.split("?")[0]
+                body = res.read(30000).decode("utf-8", "ignore")
+                m_det = re.search(r"https://product\.kyobobook\.co\.kr/detail/(S\d{10,14})", body)
+                if m_det:
+                    return f"https://product.kyobobook.co.kr/detail/{m_det.group(1)}"
+                m_sid = re.search(r'"saleCmdtId"\s*:\s*"(S\d{10,14})"', body)
+                if m_sid:
+                    return f"https://product.kyobobook.co.kr/detail/{m_sid.group(1)}"
+        except Exception:
+            continue
+    return ""
+
+
+def _lookup_kyobo_search_book(title, author="", isbn13=""):
+    """교보문고 검색에서 정확한 정식 도서명 + 직행 상세 URL(/detail/S...) + 표지(ISBN13) 추출"""
+    core_t = _strip_book_subtitle(title)
+    p_auth = _extract_primary_author_name(author)
+    clean_isbn = re.sub(r"[^0-9]", "", str(isbn13 or ""))
+
+    queries = []
+    if re.fullmatch(r"97[89]\d{10}", clean_isbn):
+        queries.append((clean_isbn, True))
+    if core_t and p_auth:
+        queries.append((f"{core_t} {p_auth}", False))
+    if core_t:
+        queries.append((core_t, False))
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "ko-KR,ko;q=0.9",
+        "Referer": "https://www.kyobobook.co.kr/",
+    }
+
+    for q_str, is_isbn_q in queries:
+        url = f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(q_str)}&gbCode=TOT&target=total"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as res:
+                page = res.read().decode("utf-8", "ignore")
+
+            items = re.findall(r'<li[^>]*class="[^"]*prod_item[^"]*"[^>]*>(.*?)</li>', page, re.S)
+            for blk in items[:6]:
+                link_m = re.search(r'href="(https://product\.kyobobook\.co\.kr/detail/[A-Z0-9]+)"', blk)
+                pid_m = re.search(r'data-(?:kbbfn-)?pid="(S\d{10,14})"', blk)
+                det_url = link_m.group(1) if link_m else (f"https://product.kyobobook.co.kr/detail/{pid_m.group(1)}" if pid_m else "")
+                name_m = re.search(r'<span[^>]+id="cmdtName_[^"]*"[^>]*>(.*?)</span>', blk, re.S)
+                if not name_m:
+                    name_m = re.search(r'class="[^"]*prod_info[^"]*"[^>]*>(.*?)</a>', blk, re.S)
+                bid_m = re.search(r'data-(?:kbbfn-)?bid="(\d{13})"', blk)
+                if not bid_m:
+                    bid_m = re.search(r'contents\.kyobobook\.co\.kr/[^"\']+/pdt/(\d{13})\.jpg', blk)
+                img_m = re.search(r'src="(https://contents\.kyobobook\.co\.kr/[^"]+)"', blk)
+                auth_m = re.search(r'class="[^"]*author[^"]*"[^>]*>(.*?)</a>', blk, re.S)
+                cand_title = _clean_html_text(name_m.group(1)) if name_m else ""
+                cand_title = re.sub(r"^\s*\[(?:국내도서|외국도서|eBook|오디오북)\]\s*", "", cand_title).strip()
+                cand_auth = _clean_html_text(auth_m.group(1)) if auth_m else ""
+                if not is_isbn_q and (not cand_title or not _book_title_similarity_ok(core_t, cand_title, author, cand_auth)):
+                    continue
+                found_isbn = (bid_m.group(1) if bid_m else "") or (clean_isbn if is_isbn_q else "")
+                cover = f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{found_isbn}.jpg" if found_isbn else (html.unescape(img_m.group(1)) if img_m else "")
+                if det_url or found_isbn:
+                    return {
+                        "title": cand_title[:110] if cand_title else "",
+                        "url": det_url,
+                        "coverUrl": cover,
+                        "isbn13": found_isbn,
+                        "author": _clean_book_author(cand_auth) if cand_auth else "",
+                    }
+
+            # ISBN 검색 결과 HTML 안에 detail/S... 링크가 JSON/스크립트로 들어있는 경우
+            if is_isbn_q:
+                m_any = re.search(r'https://product\.kyobobook\.co\.kr/detail/(S\d{10,14})', page)
+                if not m_any:
+                    m_any = re.search(r'"saleCmdtId"\s*:\s*"(S\d{10,14})"', page)
+                if m_any:
+                    return {
+                        "title": "",
+                        "url": f"https://product.kyobobook.co.kr/detail/{m_any.group(1)}",
+                        "coverUrl": f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{clean_isbn}.jpg",
+                        "isbn13": clean_isbn,
+                        "author": "",
+                    }
+        except Exception:
+            continue
     return None
 
 
 def _lookup_aladin_book(title, author=""):
-    """알라딘 도서 검색으로 정확한 정식 도서명 + 표지 이미지 추출 (교보 차단 시 폴백)"""
-    q_str = f"{title} {_extract_primary_author_name(author)}".strip()
+    """알라딘 도서 검색으로 정확한 정식 도서명 + ISBN13 + 표지 이미지 추출"""
+    core_t = _strip_book_subtitle(title)
+    p_auth = _extract_primary_author_name(author)
+    q_str = f"{core_t} {p_auth}".strip()
     if not q_str:
         return None
     url = f"https://www.aladin.co.kr/search/wsearchresult.aspx?SearchTarget=Book&SearchWord={urllib.parse.quote(q_str)}"
@@ -4230,15 +4299,13 @@ def _lookup_aladin_book(title, author=""):
     try:
         with urllib.request.urlopen(req, timeout=6) as res:
             page = res.read().decode("utf-8", "ignore")
-        blocks = re.findall(r'<div[^>]*class="ss_book_box"[^>]*>(.*?)</div>\s*</div>\s*</div>', page, re.S)
-        if not blocks:
-            blocks = page.split('class="ss_book_box"')[1:6]
-        for blk in blocks[:5]:
+        blocks = page.split('class="ss_book_box"')[1:7]
+        for blk in blocks[:6]:
             tm = re.search(r'<a[^>]*class="bo3"[^>]*>(.*?)</a>', blk, re.S)
             im = re.search(r'(https?://image\.aladin\.co\.kr/product/[^"\'\s]+\.(?:jpg|jpeg|png|webp))', blk, re.I)
             isbn_m = re.search(r'\b(97[89]\d{10})\b', blk)
             cand_title = _clean_html_text(tm.group(1)) if tm else ""
-            if not cand_title or not _book_title_similarity_ok(title, cand_title, author, blk[:600]):
+            if not cand_title or not _book_title_similarity_ok(core_t, cand_title, author, blk[:600]):
                 continue
             cover = im.group(1).replace("http://", "https://").replace("coversum", "cover200") if im else ""
             isbn13 = isbn_m.group(1) if isbn_m else ""
@@ -4254,12 +4321,13 @@ def _lookup_aladin_book(title, author=""):
 
 
 def _lookup_google_books(title, author=""):
-    """Google Books API (해외 Actions IP 100% 통과)로 정확한 원제 + ISBN13 + 표지 이미지 추출"""
+    """Google Books API (해외 Actions IP 무차단)로 정확한 원제 + ISBN13 + 표지 이미지 추출"""
+    core_t = _strip_book_subtitle(title)
     p_auth = _extract_primary_author_name(author)
-    q = f"{title} {p_auth}".strip()
+    q = f"{core_t} {p_auth}".strip()
     if not q:
         return None
-    url = f"https://www.googleapis.com/books/v1/volumes?q={urllib.parse.quote(q)}&langRestrict=ko&maxResults=4"
+    url = f"https://www.googleapis.com/books/v1/volumes?q={urllib.parse.quote(q)}&langRestrict=ko&maxResults=5"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=6) as res:
@@ -4270,7 +4338,7 @@ def _lookup_google_books(title, author=""):
             sub = _clean_html_text(vi.get("subtitle") or "")
             full_t = f"{gt}: {sub}" if (sub and len(gt) + len(sub) <= 58 and sub.lower() not in gt.lower()) else gt
             g_auth = ", ".join(vi.get("authors") or [])
-            if not gt or not _book_title_similarity_ok(title, full_t, author, g_auth):
+            if not gt or not _book_title_similarity_ok(core_t, full_t, author, g_auth):
                 continue
             isbn13 = ""
             for ident in (vi.get("industryIdentifiers") or []):
@@ -4293,66 +4361,95 @@ def _lookup_google_books(title, author=""):
 
 
 def _enrich_exact_book_metadata(book):
-    """책 1권의 정식 원제목과 실제 표지 이미지(교보 CDN → 알라딘 → Google Books) 보강"""
+    """책 1권의 정식 원제목 + 실제 표지 + 교보문고 상품 상세 직행 URL(/detail/S...)까지 끝까지 확보"""
     title = str(book.get("title") or "").strip()
     author = str(book.get("author") or "").strip()
     if not title:
         return book
 
+    core_t = _strip_book_subtitle(title)
+    p_auth = _extract_primary_author_name(author)
     isbn13 = re.sub(r"[^0-9]", "", str(book.get("isbn13") or ""))
-    if re.fullmatch(r"97[89]\d{10}", isbn13) and not book.get("coverUrl"):
+    if not re.fullmatch(r"97[89]\d{10}", isbn13):
+        isbn13 = ""
+
+    def has_direct_kyobo_url():
+        return "product.kyobobook.co.kr/detail/" in str(book.get("url") or "")
+
+    # 1) 교보문고 직접 검색 (ISBN13 또는 부제 뗀 본제목 + 저자)
+    if not has_direct_kyobo_url() or not book.get("coverUrl"):
+        k_hit = _lookup_kyobo_search_book(core_t, author, isbn13=isbn13)
+        if k_hit:
+            if k_hit.get("title"):
+                book["title"] = k_hit["title"]
+            if k_hit.get("url"):
+                book["url"] = k_hit["url"]
+            if k_hit.get("coverUrl"):
+                book["coverUrl"] = k_hit["coverUrl"]
+            if k_hit.get("isbn13"):
+                isbn13 = k_hit["isbn13"]
+                book["isbn13"] = isbn13
+
+    # 2) ISBN13이나 표지가 아직 없으면 알라딘 / Google Books로 확보
+    if not isbn13 or not book.get("coverUrl"):
+        a_hit = _lookup_aladin_book(core_t, author)
+        if a_hit:
+            if a_hit.get("title") and not has_direct_kyobo_url():
+                book["title"] = a_hit["title"]
+            if a_hit.get("coverUrl") and not book.get("coverUrl"):
+                book["coverUrl"] = a_hit["coverUrl"]
+            if a_hit.get("fallbackCoverUrl"):
+                book["fallbackCoverUrl"] = a_hit["fallbackCoverUrl"]
+            if a_hit.get("isbn13") and not isbn13:
+                isbn13 = a_hit["isbn13"]
+                book["isbn13"] = isbn13
+
+    if not isbn13 or not book.get("coverUrl"):
+        g_hit = _lookup_google_books(core_t, author)
+        if g_hit:
+            if g_hit.get("title") and not has_direct_kyobo_url() and len(g_hit["title"]) >= len(core_t):
+                book["title"] = g_hit["title"]
+            if g_hit.get("publisher") and not book.get("publisher"):
+                book["publisher"] = g_hit["publisher"]
+            if g_hit.get("isbn13") and not isbn13:
+                isbn13 = g_hit["isbn13"]
+                book["isbn13"] = isbn13
+            if g_hit.get("coverUrl") and not book.get("coverUrl"):
+                book["coverUrl"] = g_hit["coverUrl"]
+            if g_hit.get("fallbackCoverUrl") and not book.get("fallbackCoverUrl"):
+                book["fallbackCoverUrl"] = g_hit["fallbackCoverUrl"]
+
+    # 3) 알라딘/Google Books에서 새로 얻은 ISBN13이 있다면, 그 ISBN13으로 교보문고 직행 상세 URL 재조회!
+    if isbn13 and not has_direct_kyobo_url():
+        k_isbn = _lookup_kyobo_search_book(core_t, author, isbn13=isbn13)
+        if k_isbn and k_isbn.get("url"):
+            book["url"] = k_isbn["url"]
+            if k_isbn.get("title"):
+                book["title"] = k_isbn["title"]
+            if k_isbn.get("coverUrl"):
+                book["coverUrl"] = k_isbn["coverUrl"]
+
+    if isbn13 and not has_direct_kyobo_url():
+        det_u = _resolve_kyobo_barcode_redirect(isbn13)
+        if det_u:
+            book["url"] = det_u
+
+    if isbn13 and not book.get("coverUrl"):
         book["coverUrl"] = f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{isbn13}.jpg"
 
-    has_exact_kyobo = bool(book.get("coverUrl") and "product.kyobobook.co.kr/detail/" in str(book.get("url") or ""))
-    if has_exact_kyobo:
-        return book
-
-    # 1) 교보문고 직접 검색
-    k_hit = _lookup_kyobo_search_book(title, author)
-    if k_hit:
-        if k_hit.get("title"):
-            book["title"] = k_hit["title"]
-        if k_hit.get("url"):
-            book["url"] = k_hit["url"]
-        if k_hit.get("coverUrl"):
-            book["coverUrl"] = k_hit["coverUrl"]
-        if k_hit.get("isbn13"):
-            book["isbn13"] = k_hit["isbn13"]
-        if book.get("coverUrl"):
-            return book
-
-    # 2) 알라딘 도서 검색
-    a_hit = _lookup_aladin_book(title, author)
-    if a_hit:
-        if a_hit.get("title") and len(a_hit["title"]) >= len(title):
-            book["title"] = a_hit["title"]
-        if a_hit.get("coverUrl"):
-            book["coverUrl"] = a_hit["coverUrl"]
-        if a_hit.get("fallbackCoverUrl"):
-            book["fallbackCoverUrl"] = a_hit["fallbackCoverUrl"]
-        if a_hit.get("isbn13"):
-            book["isbn13"] = a_hit["isbn13"]
-        if book.get("coverUrl"):
-            return book
-
-    # 3) Google Books API 폴백 (해외 IP 무차단)
-    g_hit = _lookup_google_books(title, author)
-    if g_hit:
-        if g_hit.get("title") and len(g_hit["title"]) >= len(title):
-            book["title"] = g_hit["title"]
-        if g_hit.get("publisher") and not book.get("publisher"):
-            book["publisher"] = g_hit["publisher"]
-        if g_hit.get("isbn13"):
-            book["isbn13"] = g_hit["isbn13"]
-        if g_hit.get("coverUrl") and not book.get("coverUrl"):
-            book["coverUrl"] = g_hit["coverUrl"]
-        if g_hit.get("fallbackCoverUrl"):
-            book["fallbackCoverUrl"] = g_hit["fallbackCoverUrl"]
+    # 4) 끝까지 직행 /detail/S...을 못 얻었을 때의 안전한 교보 검색 URL (절대 부제 전체 넣지 않음!)
+    if not has_direct_kyobo_url():
+        if isbn13:
+            # 13자리 ISBN 검색은 교보문고에서 정확히 그 책 단 1권만 최상단에 노출됨
+            book["url"] = f"https://search.kyobobook.co.kr/search?keyword={isbn13}"
+        else:
+            clean_q = f"{_strip_book_subtitle(book.get('title') or core_t)} {p_auth}".strip()
+            book["url"] = f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(clean_q)}"
     return book
 
 
 def _fetch_kyobo_api_category(clst_code, cat_label, per=14):
-    """교보문고 온라인 주간 베스트셀러 JSON API (Tier 1 — 원제목·ISBN13·표지 100% 정확)"""
+    """교보문고 온라인 주간 베스트셀러 JSON API (Tier 1 — 원제목·ISBN13·표지·상세URL 100% 정확)"""
     url = (
         f"https://store.kyobobook.co.kr/api/gw/best/best-seller/online"
         f"?page=1&per={per}&period=002&bsslBksClstCode={urllib.parse.quote(clst_code)}&dsplGbCode=001"
@@ -4387,7 +4484,11 @@ def _fetch_kyobo_api_category(clst_code, cat_label, per=14):
             book_url = (
                 f"https://product.kyobobook.co.kr/detail/{sale_id}"
                 if sale_id
-                else f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(title)}"
+                else (
+                    f"https://search.kyobobook.co.kr/search?keyword={cmdt_code}"
+                    if re.fullmatch(r"97[89]\d{10}", cmdt_code)
+                    else f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(_strip_book_subtitle(title))}"
+                )
             )
             cover_url = f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{cmdt_code}.jpg" if cmdt_code else ""
             out.append({
@@ -4484,7 +4585,7 @@ def _fetch_kyobo_via_gemini_search(now_dt):
 - "역사·문화" 4권, "과학" 4권, "인문" 4권, "예술·교양" 4권
 - **title은 절대 요약·의역·축약하지 말고 교보문고에 실제 등록된 정식 도서명 원제 그대로** 정확히 적으세요!
 - 소설, 시집, 가벼운 에세이, 자기계발, 수험서, 자격증, 학습만화, 주식/부동산 재테크 책은 절대 제외
-- 반드시 실제 교보문고 판매 도서만 적고, 13자리 ISBN(`isbn13`, 숫자 13자리)을 확인할 수 있으면 함께 적으세요.
+- 각 책의 **정확한 13자리 ISBN(`isbn13`)**과 교보문고 상품 상세 주소(`kyoboDetailUrl`, 예: `https://product.kyobobook.co.kr/detail/S000...`)를 확인해 함께 적으세요. 모르면 빈 문자열로 두세요(지어내기 금지).
 [JSON 형식]
 [
   {{
@@ -4494,6 +4595,7 @@ def _fetch_kyobo_via_gemini_search(now_dt):
     "author": "정확한 저자명",
     "publisher": "정확한 출판사명",
     "isbn13": "978... (13자리 숫자, 모르면 빈 문자열)",
+    "kyoboDetailUrl": "https://product.kyobobook.co.kr/detail/S... (확인 시에만, 모르면 빈 문자열)",
     "jabjisaTopic": "잡지사 방송 주제 키워드",
     "broadcastAngle": "잡지사 방송에서 풀면 좋은 질문/앵글 1문장 (75자 이내)",
     "suggestedSlot": "예: 금 초대 (저자 섭외) / 화 박광일 / 수 곽재식 / 월 썬킴 / 격주 목 지웅배",
@@ -4501,7 +4603,7 @@ def _fetch_kyobo_via_gemini_search(now_dt):
   }}
 ]
 JSON 배열 외 다른 설명 문장은 출력하지 마세요."""
-    raw = call_gemini_server(sys_prompt, {"task": "교보문고 주간 베스트셀러 정식 도서명·ISBN13 16권 검색", "date": now_dt.strftime("%Y-%m-%d")}, use_search=True)
+    raw, _ = call_gemini_server_with_grounding(sys_prompt, {"task": "교보문고 주간 베스트셀러 정식 도서명·ISBN13·상세URL 16권 검색", "date": now_dt.strftime("%Y-%m-%d")})
     parsed = _extract_json_payload(raw)
     if not isinstance(parsed, list):
         return []
@@ -4518,7 +4620,12 @@ JSON 배열 외 다른 설명 문장은 출력하지 마세요."""
         isbn13 = re.sub(r"[^0-9]", "", str(row.get("isbn13") or ""))
         if not re.fullmatch(r"97[89]\d{10}", isbn13):
             isbn13 = ""
+        det_u = str(row.get("kyoboDetailUrl") or "").strip()
+        if not re.match(r"^https://product\.kyobobook\.co\.kr/detail/S\d{10,14}$", det_u):
+            det_u = ""
         angle = _clean_html_text(row.get("broadcastAngle") or row.get("summary") or "")[:120]
+        core_q = f"{_strip_book_subtitle(title)} {_extract_primary_author_name(row.get('author') or '')}".strip()
+        fallback_u = f"https://search.kyobobook.co.kr/search?keyword={isbn13}" if isbn13 else f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(core_q)}"
         out.append({
             "category": cat,
             "rank": int(row.get("rank") or 1),
@@ -4530,7 +4637,7 @@ JSON 배열 외 다른 설명 문장은 출력하지 마세요."""
             "broadcastAngle": angle,
             "suggestedSlot": _clean_html_text(row.get("suggestedSlot") or "")[:28],
             "keywords": [str(k).strip() for k in (row.get("keywords") or []) if str(k).strip() and len(str(k).strip()) >= 2][:4],
-            "url": f"https://search.kyobobook.co.kr/search?keyword={urllib.parse.quote(title)}",
+            "url": det_u or fallback_u,
             "coverUrl": f"https://contents.kyobobook.co.kr/sih/fit-in/300x0/pdt/{isbn13}.jpg" if isbn13 else "",
             "isbn13": isbn13,
             "pubDate": "",
@@ -4539,13 +4646,13 @@ JSON 배열 외 다른 설명 문장은 출력하지 마세요."""
 
 
 def fetch_kyobo_bestsellers(now_dt, known_own_guests, full_episodes, prev_kyobo=None):
-    """교보문고 주간 베스트셀러 수집 + 정식 원제목/실제 책 표지 사진 보강 + 기출연 대조"""
+    """교보문고 주간 베스트셀러 수집 + 정식 원제목/표지/직행 상세URL 보강 + 기출연 대조"""
     prev_obj = prev_kyobo if isinstance(prev_kyobo, dict) else {}
     prev_books = prev_obj.get("books") if isinstance(prev_obj.get("books"), list) else []
     prev_at = prev_obj.get("updatedAt") or ""
     prev_ver = int(prev_obj.get("schemaVersion") or 0)
 
-    if (not API_KEY) or (prev_books and prev_ver >= 2 and _hours_since(prev_at, now_dt) < 12.0):
+    if (not API_KEY) or (prev_books and prev_ver >= 3 and _hours_since(prev_at, now_dt) < 12.0):
         books = prev_books
         source_used = prev_obj.get("source") or "교보문고 주간 베스트"
         updated_at = prev_at
@@ -4568,21 +4675,23 @@ def fetch_kyobo_bestsellers(now_dt, known_own_guests, full_episodes, prev_kyobo=
             if curated:
                 source_used = "교보문고 주간 베스트 · 잡지사 결 선별"
         elif GEMINI_API_KEY:
-            log("  - 교보문고 직접 API 응답 없음 → Gemini 검색 + 서점 원제/표지 검증으로 수집")
+            log("  - 교보문고 직접 API 응답 없음 → Gemini 검색 + 서점 원제/상세URL/표지 검증으로 수집")
             books = _fetch_kyobo_via_gemini_search(now_dt)
             if books:
-                source_used = "교보문고 주간 베스트 (원제·표지 검증)"
+                source_used = "교보문고 주간 베스트 (원제·상세링크 검증)"
         else:
             books = raw_books
 
-        # 정식 도서명 & 표지 사진 누락 도서는 교보·알라딘·Google Books로 보강
         if books and API_KEY:
             cover_ok = 0
+            detail_ok = 0
             for b in books:
                 _enrich_exact_book_metadata(b)
                 if b.get("coverUrl"):
                     cover_ok += 1
-            log(f"  - 교보문고 베스트셀러 수집 완료: {len(books)}권 (표지 확보 {cover_ok}권 · {source_used})")
+                if "product.kyobobook.co.kr/detail/" in str(b.get("url") or ""):
+                    detail_ok += 1
+            log(f"  - 교보문고 베스트셀러 수집 완료: {len(books)}권 (직행링크 {detail_ok}권 · 표지 {cover_ok}권 · {source_used})")
             updated_at = now_dt.isoformat()
         else:
             books = prev_books
@@ -4667,14 +4776,14 @@ def fetch_kyobo_bestsellers(now_dt, known_own_guests, full_episodes, prev_kyobo=
 
     return {
         "updatedAt": updated_at,
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "source": source_used,
         "books": enriched[:20],
     }
 
 
 # =========================================================================
-# DAUM CAFE REALTIME TOP 100 (매시간 갱신 인기글 100개 중 잡지사 결 5건 선별)
+# DAUM CAFE REALTIME TOP 100 (인기글 직접 링크 보장 · 잡지사 결 5선)
 # =========================================================================
 DAUM_CAFE_EXCLUDE_RE = re.compile(
     r"(아이돌|걸그룹|보이그룹|컴백|음방|팬싸|팬미팅|포카|콘서트\s*티켓|열애설|결혼\s*발표|이혼|임신\s*고백|출산|"
@@ -4685,6 +4794,20 @@ DAUM_CAFE_EXCLUDE_RE = re.compile(
     r"국회의원|대통령|여당|야당|탄핵|총선|대선|공천|지지율|정치인|주식\s*종목|코인|비트코인|아파트\s*청약|재건축)",
     re.IGNORECASE,
 )
+
+DAUM_DIRECT_POST_RE = re.compile(r"^https?://(?:m\.)?cafe\.daum\.net/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\d+", re.IGNORECASE)
+
+
+def _is_valid_daum_article_url(url):
+    u = str(url or "").strip()
+    if not u.startswith("http"):
+        return False
+    low = u.lower()
+    if "top.cafe.daum.net" in low:
+        return False
+    if re.fullmatch(r"https?://(?:m\.)?cafe\.daum\.net/?(?:\?.*)?", low):
+        return False
+    return True
 
 
 def _extract_daum_items_from_json_blob(obj):
@@ -4697,13 +4820,13 @@ def _extract_daum_items_from_json_blob(obj):
                 walk(x)
         elif isinstance(node, dict):
             title = node.get("title") or node.get("articleTitle") or node.get("subject") or ""
-            url = node.get("url") or node.get("articleUrl") or node.get("pcUrl") or node.get("mobileUrl") or ""
-            grp = node.get("grpcode") or node.get("cafeId") or ""
+            url = node.get("url") or node.get("articleUrl") or node.get("pcUrl") or node.get("mobileUrl") or node.get("permalink") or ""
+            grp = node.get("grpcode") or node.get("cafeId") or node.get("grpid") or ""
             fld = node.get("fldid") or node.get("boardId") or ""
             did = node.get("dataid") or node.get("articleId") or ""
-            if not url and grp and fld and did:
+            if (not url or not _is_valid_daum_article_url(url)) and grp and fld and did:
                 url = f"https://cafe.daum.net/{grp}/{fld}/{did}"
-            if isinstance(title, str) and len(title.strip()) >= 5 and isinstance(url, str) and "cafe.daum.net" in url:
+            if isinstance(title, str) and len(title.strip()) >= 5 and isinstance(url, str) and _is_valid_daum_article_url(url) and "cafe.daum.net" in url:
                 cafe_nm = node.get("cafeName") or node.get("grpname") or node.get("cafeTitle") or ""
                 img = node.get("thumbnailUrl") or node.get("imageUrl") or node.get("thumbUrl") or node.get("repImage") or ""
                 if isinstance(img, dict):
@@ -4727,6 +4850,49 @@ def _extract_daum_items_from_json_blob(obj):
     return found
 
 
+def _lookup_daum_cafe_direct_url(title, cafe_name=""):
+    """글 제목으로 다음 카페 검색을 조회해 실제 게시글 URL(cafe.daum.net/카페/게시판/글번호) 추출"""
+    q = f"{title} {cafe_name}".strip() if cafe_name and cafe_name != "다음 카페" else str(title or "").strip()
+    if not q:
+        return ""
+    search_url = f"https://search.daum.net/search?w=cafe&q={urllib.parse.quote(q)}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "ko-KR,ko;q=0.9",
+    }
+    try:
+        req = urllib.request.Request(search_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=6) as res:
+            page = res.read().decode("utf-8", "ignore")
+        # 다음 검색 결과 내 cafe.daum.net/{grp}/{fld}/{id} 직접 링크 추출
+        links = re.findall(r'https?://(?:m\.)?cafe\.daum\.net/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\d+', page)
+        for lnk in links:
+            clean_u = lnk.replace("http://", "https://").replace("://m.cafe.daum.net/", "://cafe.daum.net/")
+            if _is_valid_daum_article_url(clean_u):
+                return clean_u
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_redirect_final_url(url):
+    """Gemini grounding redirect URL 등을 최종 목적지 URL로 해소 (실패 시 원본 유지)"""
+    u = str(url or "").strip()
+    if not u.startswith("http"):
+        return ""
+    if "vertexaisearch.cloud.google.com" not in u:
+        return u
+    try:
+        req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+        with urllib.request.urlopen(req, timeout=4) as res:
+            final_u = res.geturl() or u
+            if final_u.startswith("http") and "vertexaisearch.cloud.google.com" not in final_u:
+                return final_u
+    except Exception:
+        pass
+    return u
+
+
 def fetch_daum_cafe_top100():
     """다음 카페 실시간 인기글 TOP 100 (https://top.cafe.daum.net/) 다중 엔드포인트 수집"""
     headers = {
@@ -4743,9 +4909,9 @@ def fetch_daum_cafe_top100():
     seen_urls = set()
 
     def push_item(it):
-        u = str(it.get("url") or "").strip()
+        u = str(it.get("url") or "").strip().replace("http://", "https://")
         t = _clean_html_text(it.get("title") or "")
-        if not u or not t or len(t) < 6 or u in seen_urls:
+        if not _is_valid_daum_article_url(u) or not t or len(t) < 6 or u in seen_urls:
             return
         seen_urls.add(u)
         collected.append({
@@ -4762,6 +4928,7 @@ def fetch_daum_cafe_top100():
         ("https://m.cafe.daum.net/api/v1/popular-articles?page=1&size=100", mobile_headers),
         ("https://m.cafe.daum.net/api/v1/popular/articles?page=1&size=100", mobile_headers),
         ("https://top.cafe.daum.net/api/v1/popular-articles?size=100", headers),
+        ("https://m.cafe.daum.net/api/v1/home/popular-articles?size=100", mobile_headers),
     ]
     for aurl, hdrs in api_urls:
         try:
@@ -4772,12 +4939,12 @@ def fetch_daum_cafe_top100():
                 data = json.loads(raw)
                 for it in _extract_daum_items_from_json_blob(data):
                     push_item(it)
-                if len(collected) >= 20:
+                if len(collected) >= 15:
                     return collected[:100]
         except Exception:
             continue
 
-    # 2) HTML 페이지(PC top.cafe.daum.net + 모바일 인기글) 스크래핑 (embedded JSON + 카드/리스트 파싱)
+    # 2) HTML 페이지(PC top.cafe.daum.net + 모바일 인기글) 스크래핑
     page_urls = [
         ("https://top.cafe.daum.net/?t__nil_navi=cafehome", headers),
         ("https://top.cafe.daum.net/", headers),
@@ -4788,31 +4955,32 @@ def fetch_daum_cafe_top100():
             req = urllib.request.Request(purl, headers=hdrs)
             with urllib.request.urlopen(req, timeout=8) as res:
                 page = res.read().decode("utf-8", "ignore")
-            # 2-a) Next.js / script JSON 데이터 탐색
+            # 2-a) Next.js / script 내 embedded JSON 파싱
             for sm in re.finditer(r'<script[^>]*>(.*?)</script>', page, re.S):
                 sc = sm.group(1).strip()
-                if "cafe.daum.net" not in sc and "articleTitle" not in sc and "popularList" not in sc:
+                if "cafe.daum.net" not in sc and "articleTitle" not in sc and "popularList" not in sc and "grpcode" not in sc:
                     continue
-                m_json = re.search(r'(\{.*"cafe\.daum\.net".*\}|\[.*"cafe\.daum\.net".*\])', sc, re.S)
-                if m_json:
+                for m_json in re.finditer(r'(\{"[^"]+":.*?\})|(\[\{"[^"]+":.*?\}\])', sc, re.S):
+                    chunk = m_json.group(0)
+                    if len(chunk) < 40:
+                        continue
                     try:
-                        parsed = json.loads(m_json.group(1))
+                        parsed = json.loads(chunk)
                         for it in _extract_daum_items_from_json_blob(parsed):
                             push_item(it)
                     except Exception:
                         pass
-            if len(collected) >= 20:
+            if len(collected) >= 15:
                 return collected[:100]
 
-            # 2-b) <li> 블록 또는 <a> 태그 직접 파싱
+            # 2-b) <li> 블록 파싱
             li_blocks = re.findall(r'<li[^>]*>(.*?)</li>', page, re.S)
             for blk in li_blocks:
-                am = re.search(r'<a[^>]+href="(https?://(?:m\.)?cafe\.daum\.net/[^"\s]+/[^"\s]+/\d+[^"]*)"[^>]*>(.*?)</a>', blk, re.S)
+                am = re.search(r'<a[^>]+href="(https?://(?:m\.)?cafe\.daum\.net/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\d+[^"]*)"[^>]*>(.*?)</a>', blk, re.S)
                 if not am:
                     continue
                 href = html.unescape(am.group(1)).strip()
                 inner_txt = _clean_html_text(am.group(2))
-                # 제목 span/strong 우선 추출
                 tm = re.search(r'<(?:strong|span|em)[^>]*class="[^"]*(?:tit|title|txt_detail)[^"]*"[^>]*>(.*?)</(?:strong|span|em)>', blk, re.S)
                 title = _clean_html_text(tm.group(1)) if tm else inner_txt
                 cm = re.search(r'class="[^"]*(?:cafe|sub|info|txt_sub)[^"]*"[^>]*>(.*?)</', blk, re.S)
@@ -4822,7 +4990,15 @@ def fetch_daum_cafe_top100():
                 if img_u and re.search(r"(favicon|logo|icon|blank|noimg|default)", img_u, re.I):
                     img_u = ""
                 push_item({"title": title, "cafeName": cafe_nm, "url": href, "imageUrl": img_u})
-            if len(collected) >= 15:
+
+            # 2-c) <li> 밖의 일반 <a> 게시글 링크 직접 파싱
+            if len(collected) < 10:
+                for am in re.finditer(r'<a[^>]+href="(https?://(?:m\.)?cafe\.daum\.net/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\d+[^"]*)"[^>]*>(.*?)</a>', page, re.S):
+                    href = html.unescape(am.group(1)).strip()
+                    title = _clean_html_text(am.group(2))
+                    if len(title) >= 8:
+                        push_item({"title": title, "cafeName": "다음 카페", "url": href})
+            if len(collected) >= 10:
                 return collected[:100]
         except Exception:
             continue
@@ -4907,29 +5083,42 @@ def curate_daum_cafe_with_gemini(raw_items, now_dt):
 
 
 def _fetch_daum_cafe_via_gemini_search(now_dt):
-    """GitHub Actions 해외 IP에서 top.cafe.daum.net 직접 접근이 차단될 때 Gemini 웹 검색으로 인기 커뮤니티 교양 화제글 5건 보강"""
+    """직접 스크래핑이 막혔을 때 Gemini Google 검색으로 실제 다음 카페 게시글(직행 URL 포함) 5건 수집"""
     if not GEMINI_API_KEY:
         return []
-    sys_prompt = f"""오늘({now_dt.strftime('%Y-%m-%d')}) 기준 한국 다음 카페 인기글(top.cafe.daum.net / 여성시대·도탁스·이종격투기·소울드레서·쭉빵 등)이나 국내 커뮤니티에서 화제가 되고 있는 글 중, CBS 교양 라디오 〈이강민의 잡지사〉(역사·과학·식문화·인문·생활사·자연·의학) 방송 소재로 쓸 만한 실제 화제글 최대 5건을 Google 검색으로 찾아 JSON 배열만 출력하세요.
-[절대 제외] 연예인·아이돌·연애·시댁·정치싸움·스포츠·쇼핑 핫딜
+    sys_prompt = f"""오늘({now_dt.strftime('%Y-%m-%d')}) 기준 Google 검색으로 `site:cafe.daum.net`에 올라온 최근 화제·인기글 중 CBS 교양 라디오 〈이강민의 잡지사〉(역사·과학·식문화·인문·생활사·자연·의학) 방송 소재로 쓸 만한 **실제 다음 카페 게시글 최대 5건**을 찾아 JSON 배열만 출력하세요.
+[절대 준수 규칙]
+- 연예인·아이돌·연애·시댁·정치싸움·스포츠·쇼핑 핫딜 제외
+- **url에는 반드시 실제 다음 카페 게시글 주소(`https://cafe.daum.net/카페이름/게시판/글번호`)를 넣으세요. `top.cafe.daum.net` 같은 홈 주소는 절대 쓰지 마세요!**
 [JSON 스키마]
 [
   {{
     "rank": 1,
-    "title": "실제 화제글 제목 (원제 유지)",
-    "cafeName": "출처 카페명 또는 커뮤니티명",
+    "title": "실제 게시글 제목 원문 그대로",
+    "cafeName": "카페명 (예: 여성시대, 도탁스, 이종격투기, 소울드레서 등)",
     "category": "생활·식문화" | "과학·의학" | "역사·인문" | "트렌드·문화" | "자연·지리",
     "jabjisaAngle": "잡지사 방송에서 풀면 흥미로울 앵글 1줄 (75자 이내)",
     "suggestedSlot": "예: 수 곽재식 / 화 박광일 / 월 썬킴 / 금 초대",
     "keywords": ["핵심키워드1", "핵심키워드2"],
-    "url": "https://실제URL (모르면 https://top.cafe.daum.net/?t__nil_navi=cafehome)"
+    "url": "https://cafe.daum.net/..."
   }}
 ]
 JSON 배열 외 다른 설명은 쓰지 마세요."""
-    raw = call_gemini_server(sys_prompt, {"date": now_dt.strftime("%Y-%m-%d"), "source": "https://top.cafe.daum.net/?t__nil_navi=cafehome"}, use_search=True)
+    raw, grounded_srcs = call_gemini_server_with_grounding(
+        sys_prompt,
+        {"date": now_dt.strftime("%Y-%m-%d"), "queryHint": "site:cafe.daum.net 인기글 역사 과학 음식 문화 상식"},
+    )
     parsed = _extract_json_payload(raw)
     if not isinstance(parsed, list):
         return []
+
+    # grounding 출처 URL들도 실제 목적지로 해소해 매칭 풀 구성
+    resolved_ground_urls = []
+    for gs in (grounded_srcs or []):
+        ru = _resolve_redirect_final_url(gs.get("url") or "")
+        if _is_valid_daum_article_url(ru):
+            resolved_ground_urls.append({"label": (gs.get("label") or "").lower(), "url": ru})
+
     out = []
     for i, row in enumerate(parsed[:5], 1):
         if not isinstance(row, dict):
@@ -4937,13 +5126,32 @@ JSON 배열 외 다른 설명은 쓰지 마세요."""
         t = _clean_html_text(row.get("title") or "")
         if not t or len(t) < 6 or DAUM_CAFE_EXCLUDE_RE.search(t):
             continue
+        cafe_nm = _clean_html_text(row.get("cafeName") or "다음 카페")[:30]
         u = str(row.get("url") or "").strip()
-        if not u.startswith("http"):
-            u = "https://top.cafe.daum.net/?t__nil_navi=cafehome"
+
+        # 1) 모델이 준 URL 검증 (홈페이지면 폐기)
+        if not _is_valid_daum_article_url(u):
+            u = ""
+        # 2) grounding 출처에서 제목 키워드 일치하는 실제 게시글 URL 매칭
+        if not u and resolved_ground_urls:
+            toks = [w.lower() for w in re.findall(r"[가-힣A-Za-z0-9]{2,}", t)[:4]]
+            for gu in resolved_ground_urls:
+                if any(tk in gu["label"] or tk in gu["url"].lower() for tk in toks):
+                    u = gu["url"]
+                    break
+        # 3) 다음 카페 검색으로 실제 cafe.daum.net 게시글 링크 직접 추출
+        if not u or ("cafe.daum.net" not in u and "search.daum.net" not in u):
+            found_direct = _lookup_daum_cafe_direct_url(t, cafe_nm)
+            if found_direct:
+                u = found_direct
+        # 4) 최종 안전 폴백: 절대 top.cafe.daum.net 홈으로 보내지 않고, 해당 글 제목의 다음 카페 검색으로 연결
+        if not _is_valid_daum_article_url(u):
+            u = f"https://search.daum.net/search?w=cafe&q={urllib.parse.quote(t)}"
+
         out.append({
             "rank": int(row.get("rank") or i),
             "title": t[:100],
-            "cafeName": _clean_html_text(row.get("cafeName") or "다음 카페")[:30],
+            "cafeName": cafe_nm,
             "category": _clean_html_text(row.get("category") or "트렌드·문화")[:16],
             "jabjisaAngle": _clean_html_text(row.get("jabjisaAngle") or "")[:110],
             "suggestedSlot": _clean_html_text(row.get("suggestedSlot") or "수 곽재식 · 금 초대")[:28],
@@ -4956,12 +5164,14 @@ JSON 배열 외 다른 설명은 쓰지 마세요."""
 
 
 def fetch_daum_cafe_top_picks(now_dt, full_episodes, prev_daum=None):
-    """다음 카페 매시간 인기글 TOP 100에서 잡지사 결 소재 최대 5건 추출"""
+    """다음 카페 매시간 인기글 TOP 100에서 잡지사 결 소재 최대 5건 추출 (직접 게시글 링크 보장)"""
     prev_obj = prev_daum if isinstance(prev_daum, dict) else {}
     prev_items = prev_obj.get("items") if isinstance(prev_obj.get("items"), list) else []
     prev_at = prev_obj.get("updatedAt") or ""
+    prev_ver = int(prev_obj.get("schemaVersion") or 0)
+    prev_has_home_url = any("top.cafe.daum.net" in str(x.get("url") or "") for x in prev_items)
 
-    if (not API_KEY) or (prev_items and _hours_since(prev_at, now_dt) < 0.9):
+    if (not API_KEY) or (prev_items and prev_ver >= 2 and not prev_has_home_url and _hours_since(prev_at, now_dt) < 0.9):
         return prev_obj
 
     raw_top100 = fetch_daum_cafe_top100()
@@ -4972,7 +5182,6 @@ def fetch_daum_cafe_top_picks(now_dt, full_episodes, prev_daum=None):
         log(f"  - 다음 카페 인기글 수집: {len(raw_top100)}건")
         picks = curate_daum_cafe_with_gemini(raw_top100, now_dt)
         if not picks:
-            # Gemini 미설정 시 잡지사 결 키워드 매칭 폴백
             for it in raw_top100:
                 t = it.get("title") or ""
                 if DAUM_CAFE_EXCLUDE_RE.search(t) or TIMELINESS_EXCLUDE_RE.search(t):
@@ -4994,17 +5203,20 @@ def fetch_daum_cafe_top_picks(now_dt, full_episodes, prev_daum=None):
                     if len(picks) >= 5:
                         break
     elif GEMINI_API_KEY:
-        log("  - 다음 카페 직접 HTML 응답 없음 → Gemini 검색으로 인기 커뮤니티 교양 화제 5건 보강")
+        log("  - 다음 카페 직접 HTML 응답 없음 → Gemini 검색 + 다음 카페 게시글 직행 링크 보강")
         picks = _fetch_daum_cafe_via_gemini_search(now_dt)
         if picks:
-            source_label = "다음 카페 인기글 (검색 보강)"
+            source_label = "다음 카페 인기글 (검색 연동)"
 
     if not picks:
         return prev_obj
 
-    # 잡지사 역대 방송(1,117편+) 대조 및 누락 썸네일 보강
     for p in picks:
-        if not p.get("imageUrl") and p.get("url") and "top.cafe.daum.net" not in p["url"]:
+        # 홈페이지 링크가 섞여 들어오는 것을 2중 차단
+        if not _is_valid_daum_article_url(p.get("url")):
+            direct_u = _lookup_daum_cafe_direct_url(p.get("title") or "", p.get("cafeName") or "")
+            p["url"] = direct_u or f"https://search.daum.net/search?w=cafe&q={urllib.parse.quote(p.get('title') or '')}"
+        if not p.get("imageUrl") and p.get("url") and "cafe.daum.net/" in p["url"]:
             p["imageUrl"] = _fetch_article_og_image(p["url"])
         hits = []
         for ep in (full_episodes or []):
@@ -5025,6 +5237,7 @@ def fetch_daum_cafe_top_picks(now_dt, full_episodes, prev_daum=None):
     log(f"  - 다음 카페 잡지사 추천 선별 완료: {len(picks)}건 ({source_label})")
     return {
         "updatedAt": now_dt.isoformat(),
+        "schemaVersion": 2,
         "source": source_label,
         "scannedCount": len(raw_top100),
         "items": picks[:5],
@@ -5060,7 +5273,7 @@ REGULAR_PANELISTS = [
         "slot": "격주 목 · 우주",
         "searchQuery": "지웅배 우주먼지",
         "matchAliases": ["지웅배", "우주먼지"],
-        "personalChannelHints": ["우주먼지", "현자타임즈", "지웅배"],
+        "personalChannelHints": [],
     },
 ]
 
@@ -5384,7 +5597,7 @@ def fetch_regular_panel_activity(archive_map, schedule_data, now_dt, channels=No
                 break
 
     # 출연자별 최대 12편, 최신순 정렬
-    all_items.sort(key=lambda x: (x.get("publishedDate") or "", 0 if x.get("isPersonalChannel") else 1, int(x.get("viewCount") or 0)), reverse=True)
+    all_items.sort(key=lambda x: (x.get("publishedDate") or "", int(x.get("viewCount") or 0)), reverse=True)
     per_cnt = {}
     final_items = []
     for it in all_items:

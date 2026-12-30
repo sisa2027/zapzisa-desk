@@ -8,6 +8,7 @@ import urllib.parse
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
 
 API_KEY = os.environ.get("YT_API_KEY", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -3644,6 +3645,149 @@ def load_full_episodes_archive():
         return []
 
 
+def _extract_episode_no_from_text(text):
+    """설명글 최상단에 이벤트 공지가 있어도 하단 타임스탬프(예: 0:00:00 1119화. 그거 사전 5)까지 전체 스캔해 회차 추출"""
+    s = str(text or "")
+    if not s:
+        return None
+    # 1순위: 타임스탬프(0:00:00 또는 00:00) 바로 뒤의 '1119화.' 형태
+    for m in re.finditer(r"(?:^|[\r\n])\s*(?:\d{1,2}:)?\d{1,2}:\d{2}\s+[\[\(#제]?\s*(\d{3,4})\s*화(?:\.|\]|\)|[\s·\-:]|$)", s):
+        num = int(m.group(1))
+        if 100 <= num <= 5000:
+            return num
+    # 2순위: 본문/제목 어디든 등장하는 '1119화' 표기 (단, '1화/2화' 같은 소단위 번호 배제)
+    for m in re.finditer(r"(?:^|[\s\[\(#제·|:])(\d{3,4})\s*화(?:\.|\]|\)|[\s·\-:,]|$)", s):
+        num = int(m.group(1))
+        if 100 <= num <= 5000:
+            return num
+    return None
+
+
+def _fix_future_or_rollover_broadcast_date(bdate, pub_date, now_dt):
+    """연말 연도 오인식(예: 2026-12-29 방송이 2027-12-29로 기록된 경우) 자동 교정"""
+    bd = str(bdate or "").strip()[:10]
+    pd = str(pub_date or "").strip()[:10]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", bd):
+        return bd
+    try:
+        b_dt = datetime.strptime(bd, "%Y-%m-%d").date()
+    except Exception:
+        return bd
+    today_d = now_dt.date()
+    p_dt = None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", pd):
+        try:
+            p_dt = datetime.strptime(pd, "%Y-%m-%d").date()
+        except Exception:
+            p_dt = None
+
+    is_future = (b_dt - today_d).days > 2
+    is_rollover_ahead_of_pub = bool(p_dt and (b_dt - p_dt).days > 180)
+
+    if is_future or is_rollover_ahead_of_pub:
+        # 1순위: published_at의 연도로 월-일 교체했을 때 published_at 전후 45일 이내면 그대로 복구
+        if p_dt:
+            for cand_year in (p_dt.year, p_dt.year - 1):
+                try:
+                    cand = b_dt.replace(year=cand_year)
+                except ValueError:
+                    continue
+                if abs((cand - p_dt).days) <= 45 and (cand - today_d).days <= 2:
+                    return cand.strftime("%Y-%m-%d")
+            return p_dt.strftime("%Y-%m-%d")
+        # 2순위: published_at이 없으면 1년 차감
+        try:
+            prev_y = b_dt.replace(year=b_dt.year - 1)
+            if (prev_y - today_d).days <= 2:
+                return prev_y.strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    return bd
+
+
+def repair_and_save_episodes_archive(own_archive_map, now_dt, vid_cache=None):
+    """data/episodes.json의 연말 미래날짜 오류(27.12.29->26.12.29)와 누락 회차(하단 타임스탬프 1119화 등) 자동 복구"""
+    if not os.path.exists(EPISODES_PATH):
+        return []
+    try:
+        with open(EPISODES_PATH, "r", encoding="utf-8") as f:
+            raw_obj = json.load(f)
+    except Exception:
+        return []
+
+    is_dict = isinstance(raw_obj, dict)
+    episodes = raw_obj.get("episodes") if is_dict else (raw_obj if isinstance(raw_obj, list) else [])
+    if not isinstance(episodes, list) or not episodes:
+        return []
+
+    own_map = own_archive_map if isinstance(own_archive_map, dict) else {}
+    fixed_date_cnt = 0
+    fixed_ep_cnt = 0
+
+    # 최근 40편 중 episode_no가 누락되었는데 own_archive_map에 설명글이 없는 경우 YouTube API로 보강 조회
+    missing_vids = []
+    for ep in episodes[:40]:
+        if not isinstance(ep, dict):
+            continue
+        vid = ep.get("video_id") or ""
+        if vid and not ep.get("episode_no") and (ep.get("episode_type") or "정규") not in ("특집", "라이브"):
+            if not (own_map.get(vid) or {}).get("rawDescription"):
+                missing_vids.append(vid)
+
+    fetched_descs = {}
+    if API_KEY and missing_vids:
+        v_cache = vid_cache if vid_cache is not None else {}
+        vmap = fetch_videos_by_ids(missing_vids[:20], v_cache)
+        for vid, v in vmap.items():
+            fetched_descs[vid] = ((v.get("snippet") or {}).get("description") or "")
+
+    for ep in episodes:
+        if not isinstance(ep, dict):
+            continue
+        vid = ep.get("video_id") or ""
+        own_rec = own_map.get(vid) or {}
+
+        # 1) 미래 날짜 / 연도 롤오버 오류 보정
+        orig_bd = ep.get("broadcast_date") or ""
+        pub_d = ep.get("published_at") or own_rec.get("publishedDate") or ""
+        new_bd = _fix_future_or_rollover_broadcast_date(orig_bd, pub_d, now_dt)
+        if new_bd and new_bd != orig_bd:
+            ep["broadcast_date"] = new_bd
+            fixed_date_cnt += 1
+
+        # 2) 누락 회차 번호 설명글 전체(하단 타임스탬프 포함) 스캔 복구
+        if not ep.get("episode_no") and (ep.get("episode_type") or "정규") not in ("특집", "라이브"):
+            desc_text = own_rec.get("rawDescription") or fetched_descs.get(vid) or ""
+            combined = "\n".join([
+                desc_text,
+                ep.get("title") or "",
+                ep.get("cbs_title") or "",
+            ])
+            found_no = _extract_episode_no_from_text(combined)
+            if found_no:
+                ep["episode_no"] = found_no
+                if not ep.get("episode_type"):
+                    ep["episode_type"] = "정규"
+                fixed_ep_cnt += 1
+
+    if fixed_date_cnt or fixed_ep_cnt:
+        episodes.sort(
+            key=lambda e: (str(e.get("broadcast_date") or e.get("published_at") or ""), int(e.get("episode_no") or 0)),
+            reverse=True,
+        )
+        try:
+            if is_dict:
+                raw_obj["episodes"] = episodes
+                raw_obj["updated_at"] = now_dt.isoformat()
+            with open(EPISODES_PATH, "w", encoding="utf-8") as f:
+                json.dump(sanitize_utf8(raw_obj if is_dict else episodes), f, ensure_ascii=False, indent=2)
+            log(f"  - data/episodes.json 자동 보정 완료: 날짜 교정 {fixed_date_cnt}건 · 누락 회차 복구 {fixed_ep_cnt}건")
+        except Exception as e:
+            log(f"⚠️ data/episodes.json 보정 저장 실패: {e}")
+
+    return episodes
+
+
 def load_schedule_data():
     if not os.path.exists(SCHEDULE_PATH):
         return {"items": [], "regularLineup": []}
@@ -3664,16 +3808,35 @@ TIMELINESS_EXCLUDE_RE = re.compile(
     r"(로또|연금복권|주가|코스피|코스닥|나스닥|비트코인|환율|가상자산|코인\s*투자|재테크|부동산|아파트\s*분양|청약|재건축|전세|"
     r"프로야구|프로축구|프로배구|프로농구|KBO|K리그|MLB|NBA|EPL|프리미어리그|라리가|분데스리가|챔피언스리그|유로파리그|"
     r"사우디\s*프로|알나스르|알아흘리|알힐랄|호날두|메시|손흥민|이강인|김민재|오타니|류현진|골프|LPGA|PGA|테니스\s*오픈|승리\s*견인|멀티골|홈런|선발\s*등판|"
-    r"열애설|결혼\s*발표|이혼|쌍둥이|득남|득녀|출산|임신\s*고백|부고|별세|발인|드라마\s*시청률|몇부작|재방송|출연진|아이돌|걸그룹|보이그룹|컴백|쇼케이스|팬미팅|음방|빌보드\s*차트|"
+    r"열애설|결혼\s*발표|이혼|쌍둥이|득남|득녀|출산|임신\s*고백|부고|별세|발인|몇부작|재방송|아이돌|걸그룹|보이그룹|컴백|쇼케이스|팬미팅|음방|빌보드\s*차트|"
     r"연세대\s*원주|원주캠|수시\s*모집|정시\s*모집|입시\s*결과|합격자\s*발표|모의고사|등급컷|"
     r"신차\s*출시|시승기|프로모션|할인\s*행사|사전예약|호텔\s*패키지|숙박\s*특가|무료\s*증정|쿠폰\s*지급|오픈\s*이벤트|"
-    r"국회의원|여당|야당|탄핵|대선\s*후보|총선|정당\s*지지율|공천|특검|국정감사|대통령\s*지지율|장관\s*후보)",
+    r"국회의원|여당|야당|탄핵|대선\s*후보|총선|정당\s*지지율|공천|특검|국정감사|대통령\s*지지율|장관\s*후보|"
+    r"살인|강간|성폭행|성추행|음주운전|뺑소니|마약\s*투약|구속\s*영장|불구속\s*기소|징역\s*\d+년|화재\s*발생|추락\s*사망|변사체)",
     re.IGNORECASE,
 )
 
 
-def fetch_google_news_rss(query, limit=6):
-    url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=ko&gl=KR&ceid=KR:ko"
+def _is_rss_pubdate_fresh(item_xml, now_dt, max_age_days=4):
+    """RSS <pubDate>가 지정 일수(기본 4일) 이내인지 검사 — 묵은 기사 반복 노출 차단"""
+    if not now_dt:
+        return True
+    pm = re.search(r"<pubDate>(.*?)</pubDate>", item_xml or "", re.S | re.I)
+    if not pm:
+        return True
+    try:
+        dt = parsedate_to_datetime(_clean_html_text(pm.group(1)))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_days = (now_dt.astimezone(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds() / 86400.0
+        return age_days <= float(max_age_days)
+    except Exception:
+        return True
+
+
+def fetch_google_news_rss(query, limit=6, now_dt=None, max_age_days=4):
+    q_final = query if "when:" in query else f"{query} when:3d"
+    url = f"https://news.google.com/rss/search?q={urllib.parse.quote(q_final)}&hl=ko&gl=KR&ceid=KR:ko"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"})
         with urllib.request.urlopen(req, timeout=6) as res:
@@ -3681,6 +3844,8 @@ def fetch_google_news_rss(query, limit=6):
         items = re.findall(r"<item>(.*?)</item>", xml_text, re.S)
         out = []
         for it in items:
+            if not _is_rss_pubdate_fresh(it, now_dt, max_age_days=max_age_days):
+                continue
             tm = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", it, re.S)
             lm = re.search(r"<link>(.*?)</link>", it, re.S)
             sm = re.search(r"<source[^>]*>(.*?)</source>", it, re.S)
@@ -3741,7 +3906,7 @@ def _fetch_article_og_image(article_url):
 
 
 def fetch_naver_news_section(sid1, sid2=None, label="네이버 생활문화", limit=6):
-    """네이버 뉴스 섹션(생활/문화 103, IT/과학 105 및 세부 탭)에서 교양 기사 + 기사 사진 수집"""
+    """네이버 뉴스 섹션(생활/문화 103, IT/과학 105, 사회 102 등)에서 교양·트렌드 기사 + 기사 사진 수집"""
     url = f"https://news.naver.com/breakingnews/section/{sid1}/{sid2}" if sid2 else f"https://news.naver.com/section/{sid1}"
     try:
         req = urllib.request.Request(
@@ -3755,7 +3920,6 @@ def fetch_naver_news_section(sid1, sid2=None, label="네이버 생활문화", li
         with urllib.request.urlopen(req, timeout=7) as res:
             page = res.read().decode("utf-8", "ignore")
 
-        # <li class="sa_item ..."> 단위로 파싱해야 썸네일(sa_thumb) + 본문(sa_text)을 함께 추출 가능
         item_blocks = re.findall(r'<li[^>]*class="[^"]*sa_item[^"]*"[^>]*>(.*?)</li>', page, re.S)
         if not item_blocks:
             item_blocks = re.findall(r'<div class="sa_item_inner">(.*?)</div>\s*</div>\s*</div>', page, re.S)
@@ -3797,8 +3961,8 @@ def fetch_naver_news_section(sid1, sid2=None, label="네이버 생활문화", li
         return []
 
 
-def fetch_bbc_korea_rss(limit=8):
-    """BBC 뉴스 코리아 RSS에서 국제 교양·과학·역사·문화 해설 기사 + 썸네일 사진 수집"""
+def fetch_bbc_korea_rss(limit=8, now_dt=None, max_age_days=5):
+    """BBC 뉴스 코리아 RSS에서 최근 국제 교양·과학·역사·문화 해설 기사 + 썸네일 사진 수집"""
     url = "https://feeds.bbci.co.uk/korean/rss.xml"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -3807,6 +3971,8 @@ def fetch_bbc_korea_rss(limit=8):
         items = re.findall(r"<item>(.*?)</item>", xml_text, re.S)
         out = []
         for it in items:
+            if not _is_rss_pubdate_fresh(it, now_dt, max_age_days=max_age_days):
+                continue
             tm = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", it, re.S)
             dm = re.search(r"<description>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>", it, re.S)
             lm = re.search(r"<link>(.*?)</link>", it, re.S)
@@ -3838,13 +4004,17 @@ def infer_timeliness_category_and_slot(text):
     t = text or ""
     if re.search(r"(우주|행성|망원경|NASA|별|은하|블랙홀|로켓|스타십|혜성|천문)", t, re.I):
         return "과학·우주", "격주 목 지웅배 · 수 곽재식"
+    if re.search(r"(드라마|영화|넷플릭스|OTT|해리포터|애니|웹툰|뮤지컬|팝업|신드롬|열풍|팬덤|리메이크|시리즈)", t, re.I):
+        return "대중문화·트렌드", "월 썬킴 · 수 곽재식 · 금 초대"
+    if re.search(r"(세대|Z세대|직장인|사회\s*현상|신조어|유행|소비\s*트렌드|저출산|고령화|1인\s*가구|번아웃|도파민)", t, re.I):
+        return "사회·현상", "금 초대 · 수 곽재식"
     if re.search(r"(과학|기술|AI|인공지능|바이오|물리|화학|의학|질병|신약|로봇|에너지|반도체|양자|기후|엘니뇨|폭염|한파|지진|화산|생태)", t, re.I):
         return "과학·자연", "수 곽재식 · 금 스페셜"
     if re.search(r"(조선|고려|신라|백제|고구려|한국사|문화재|발굴|박물관|유물|한글|독립|고고학|국보|보물)", t, re.I):
         return "역사·문화재", "화 박광일"
     if re.search(r"(미국|중국|일본|유럽|러시아|중동|전쟁|외교|국제|지정학|세계사|역사|BBC)", t, re.I):
         return "세계·지정학", "월 썬킴 · 금 스페셜"
-    if re.search(r"(책|신간|저자|도서|문학|전시|미술|음악|영화|디저트|음식|카페|식문화|유행|트렌드|열풍|건강|심리|뇌과학)", t, re.I):
+    if re.search(r"(책|신간|저자|도서|문학|전시|미술|음악|디저트|음식|카페|식문화|건강|심리|뇌과학)", t, re.I):
         return "트렌드·문화", "수 곽재식 · 금 초대"
     return "생활·교양", "금 초대 · 기획 검토"
 
@@ -3866,8 +4036,14 @@ def _extract_json_payload(raw_text):
         return None
 
 
-def curate_timeliness_with_gemini(candidates, now_dt):
-    """수집된 네이버 생활/문화·과학·BBC·교양 뉴스 후보 25~30건 중 잡지사 결에 맞는 6건만 Gemini가 1차 선별"""
+def _norm_timeliness_key(title="", url=""):
+    u = str(url or "").strip().split("?")[0].lower()
+    t = re.sub(r"[^가-힣a-z0-9]", "", str(title or "").lower())[:22]
+    return t or u
+
+
+def curate_timeliness_with_gemini(candidates, now_dt, trending_keywords=None):
+    """수집된 교양 뉴스 + 요즘 뜨는 대중문화·드라마·사회 트렌드 후보 중 잡지사 결 6건 선별 & 지식 앵글 변환"""
     if not GEMINI_API_KEY or len(candidates) < 4:
         return []
     compact = [
@@ -3878,30 +4054,43 @@ def curate_timeliness_with_gemini(candidates, now_dt):
             "title": c.get("title") or "",
             "summary": (c.get("summary") or "")[:110],
         }
-        for i, c in enumerate(candidates[:32])
+        for i, c in enumerate(candidates[:40])
     ]
     sys_prompt = """당신은 CBS 라디오·유튜브 교양 프로그램 〈이강민의 잡지사〉 기획 PD입니다.
 고정 편성: 월 썬킴(세계사) · 화 박광일(한국사) · 수 곽재식(과학) · 격주 목 지웅배(우주) · 금/격주 목 초대 게스트(인문·의학·식문화·예술).
 
-아래 기사 후보 목록에서 **40분 토크 방송으로 풀어내기 좋은 지식·교양·역사·과학·문화·트렌드 기사 정확히 6건**을 선별해 JSON 배열만 출력하세요.
+아래 최신 기사 후보 목록과 오늘의 실시간 화제 키워드에서 **40분 교양 토크 방송으로 풀어내기 좋은 주제 정확히 6건**을 선별해 JSON 배열만 출력하세요.
 [절대 제외]
-- 스포츠 경기 결과, 연예인 사생활/출산/열애, 대학 입시/캠퍼스 단신, 단순 사건·사고, 주식/부동산 시황, 정당 정치 싸움, 신차/호텔/할인 홍보 기사
-[선별 기준]
-- 분야가 한쪽으로 쏠리지 않게 역사·문화재 / 과학·우주·자연 / 식문화·의학·트렌드 / 세계·인문·책이 골고루 섞이도록 6건 선택
-- 각 항목 JSON 스키마:
+- 스포츠 경기 결과, 연예인 사생활/출산/열애, 대학 입시/캠퍼스 단신, 범죄/사건·사고, 주식/부동산 시황, 정당 정치 싸움, 신차/호텔/할인 홍보 기사
+[핵심 선별 & 잡지사 앵글 변환 규칙]
+- 6건 중 **최소 2건은 반드시 `대중문화·트렌드` 또는 `사회·현상` 분야(요즘 뜨는 드라마·영화·해리포터 같은 인기 IP·OTT 화제작·세대/사회적 유행)**에서 뽑으세요!
+- 대중문화·드라마·사회 현상 기사를 뽑을 때는 단순 흥행 소식으로 쓰지 말고, **잡지사식 지식 확장 질문**으로 바꿔 summary에 적으세요.
+  · 예시1) 해리포터 인기/열풍 → "마법 주문의 라틴어 어원·중세 연금술(니콜라스 플라멜)·영국 기숙학교 문화사·투명망토 메타물질 과학으로 풀어보기"
+  · 예시2) 화제 사극·드라마 → "드라마 속 실제 역사 팩트체크와 당시 시대상 깊이 파헤치기"
+  · 예시3) 사회적 유행·신드롬 → "왜 지금 이 현상이 번졌는지 심리학·역사적 기원·일상 과학으로 해부"
+- 나머지 4건은 역사·문화재 / 과학·우주·자연 / 식문화·트렌드 / 세계·책이 골고루 섞이게 선별하세요.
+[JSON 스키마]
 [
   {
     "idx": 원본 후보 idx 정수,
-    "category": "역사·문화재" | "과학·우주" | "과학·자연" | "트렌드·문화" | "세계·지정학" | "책·인문",
-    "title": "원본 기사 핵심을 살린 깔끔한 기획 제목 (42자 이내)",
-    "summary": "잡지사 방송에서 어떤 질문/앵글로 풀면 흥미로울지 1~2문장 (90자 이내)",
-    "suggestedSlot": "예: 화 박광일 / 수 곽재식 / 월 썬킴 / 격주 목 지웅배 / 금 초대",
+    "category": "대중문화·트렌드" | "사회·현상" | "역사·문화재" | "과학·우주" | "과학·자연" | "트렌드·문화" | "세계·지정학" | "책·인문",
+    "title": "잡지사 기획 감각이 돋보이는 깔끔한 제목 (42자 이내)",
+    "summary": "잡지사 40분 방송에서 어떤 역사·과학·인문 앵글로 풀면 재미있을지 1~2문장 (95자 이내)",
+    "suggestedSlot": "예: 월 썬킴 / 화 박광일 / 수 곽재식 / 격주 목 지웅배 / 금 초대",
     "keywords": ["핵심키워드1", "핵심키워드2", "핵심키워드3"]
   }
 ]
 JSON 외 다른 설명 문장은 쓰지 마세요."""
 
-    raw = call_gemini_server(sys_prompt, {"today": now_dt.strftime("%Y-%m-%d"), "candidates": compact}, use_search=False)
+    raw = call_gemini_server(
+        sys_prompt,
+        {
+            "today": now_dt.strftime("%Y-%m-%d"),
+            "googleTrendsKr": (trending_keywords or [])[:12],
+            "candidates": compact,
+        },
+        use_search=False,
+    )
     parsed = _extract_json_payload(raw)
     if not isinstance(parsed, list):
         return []
@@ -3934,42 +4123,93 @@ JSON 외 다른 설명 문장은 쓰지 마세요."""
             "url": orig.get("url") or "",
             "imageUrl": orig.get("imageUrl") or "",
             "updatedDate": now_dt.strftime("%Y-%m-%d"),
+            "firstSeenAt": now_dt.isoformat(),
         })
         if len(curated) >= 6:
             break
     return curated
 
 
-def build_live_timeliness_cards(now_dt, full_episodes, comp_recs=None):
-    """구글 실검 대신 네이버 뉴스 생활·문화/과학 세부 탭 + BBC 코리아 + 교양 뉴스에서 잡지사 결 이슈만 엄선"""
-    candidates = []
+def build_live_timeliness_cards(now_dt, full_episodes, comp_recs=None, prev_live_timeliness=None, prev_timeliness_history=None):
+    """네이버 생활문화·과학·사회 + BBC + Google 3일 뉴스 + Google Trends 대중문화/드라마/사회 현상 수집 + 24시간 자동 순환"""
+    today_str = now_dt.strftime("%Y-%m-%d")
+
+    # 1) 노출 이력(liveTimelinessHistory) 정리: 7일 이내 기록만 유지 + 20시간 이상 노출된 카드는 7일 쿨다운 제외!
+    history = {}
+    if isinstance(prev_timeliness_history, dict):
+        for k, meta in prev_timeliness_history.items():
+            if not isinstance(meta, dict):
+                continue
+            first_at = meta.get("firstSeenAt") or ""
+            if _hours_since(first_at, now_dt) < 168.0:
+                history[k] = meta
+
+    # 기존 analytics.json에 있던 카드들도 이력에 편입 (이력 없던 구버전 묵은 기사들 즉시 만료 처리)
+    for old_c in (prev_live_timeliness or []):
+        if not isinstance(old_c, dict):
+            continue
+        k_t = _norm_timeliness_key(old_c.get("title"), old_c.get("url"))
+        k_u = _norm_timeliness_key("", old_c.get("url"))
+        first_at = old_c.get("firstSeenAt") or ""
+        if not first_at:
+            # 구버전(firstSeenAt 없음): 오늘 날짜가 아니면 이미 24시간 경과로 간주해 바로 순환!
+            upd_d = str(old_c.get("updatedDate") or "")
+            first_at = (now_dt - timedelta(hours=25)).isoformat() if upd_d != today_str else (now_dt - timedelta(hours=21)).isoformat()
+        for kk in (k_t, k_u):
+            if kk and kk not in history:
+                history[kk] = {"firstSeenAt": first_at, "title": (old_c.get("title") or "")[:60]}
+
+    cooldown_keys = {
+        k for k, meta in history.items()
+        if _hours_since(meta.get("firstSeenAt"), now_dt) >= 20.0
+    }
+
+    candidates_fresh = []
+    candidates_cooldown = []
     seen_titles = set()
 
     def add_cand(beat, tag, item):
         t = (item.get("title") or "").strip()
-        norm = re.sub(r"[^가-힣a-z0-9]", "", t.lower())[:20]
+        u = (item.get("url") or "").strip()
+        norm = _norm_timeliness_key(t, "")
+        norm_u = _norm_timeliness_key("", u)
         if not norm or norm in seen_titles:
             return
         seen_titles.add(norm)
-        candidates.append({
+        rec = {
             "beat": beat,
             "tag": tag,
             "title": t,
             "summary": (item.get("summary") or "").strip(),
-            "url": (item.get("url") or "").strip(),
+            "url": u,
             "imageUrl": (item.get("imageUrl") or "").strip(),
             "source": (item.get("source") or beat).strip(),
-        })
+        }
+        if (norm in cooldown_keys) or (norm_u and norm_u in cooldown_keys):
+            candidates_cooldown.append(rec)
+        else:
+            candidates_fresh.append(rec)
 
-    # 1) 온라인 실행(GitHub Actions): 네이버 생활/문화(103) 세부 탭 + 과학 일반(105/228) + BBC 코리아 + Google 교양 뉴스
+    g_trends_clean = []
     if API_KEY:
+        # 2-a) Google Trends KR 실시간 화제어 (해리포터·화제 드라마·사회 현상 등 포착)
+        raw_gt = fetch_google_trends_kr()
+        for kw in raw_gt:
+            if not kw or len(kw) < 2 or TIMELINESS_EXCLUDE_RE.search(kw) or ECONOMY_POLITICS_RE.search(kw):
+                continue
+            g_trends_clean.append(kw)
+            if len(g_trends_clean) >= 12:
+                break
+
+        # 2-b) 네이버 뉴스 생활/문화 + 과학 + 사회 일반
         naver_beats = [
-            ("103", "242", "역사·문화재", "학술/문화재", "네이버 문화재", 5),
+            ("103", "242", "역사·문화재", "학술/문화재", "네이버 문화재", 4),
             ("103", "243", "책·인문", "책", "네이버 책", 4),
-            ("105", "228", "과학·우주", "과학 일반", "네이버 과학", 5),
-            ("103", "238", "트렌드·문화", "음식/맛집", "네이버 식문화", 4),
-            ("103", "241", "과학·자연", "건강정보", "네이버 건강", 4),
-            ("103", "245", "트렌드·문화", "생활문화", "네이버 생활문화", 4),
+            ("105", "228", "과학·우주", "과학 일반", "네이버 과학", 4),
+            ("103", "238", "트렌드·문화", "음식/맛집", "네이버 식문화", 3),
+            ("103", "241", "과학·자연", "건강정보", "네이버 건강", 3),
+            ("103", "245", "대중문화·트렌드", "생활문화", "네이버 생활문화", 5),
+            ("102", "257", "사회·현상", "사회 일반", "네이버 사회", 4),
         ]
         naver_total = 0
         for sid1, sid2, beat, lbl, tag, lim in naver_beats:
@@ -3977,46 +4217,55 @@ def build_live_timeliness_cards(now_dt, full_episodes, comp_recs=None):
             naver_total += len(rows)
             for r in rows:
                 add_cand(beat, tag, r)
-        # 세부 탭이 비어 있으면 네이버 생활/문화 103 메인 헤드라인 폴백
         if naver_total < 4:
             for r in fetch_naver_news_section("103", None, label="생활/문화", limit=8):
                 add_cand("트렌드·문화", "네이버 생활문화", r)
 
-        for r in fetch_bbc_korea_rss(limit=6):
+        # 2-c) BBC 뉴스 코리아 (최근 5일 이내만)
+        for r in fetch_bbc_korea_rss(limit=6, now_dt=now_dt, max_age_days=5):
             add_cand("세계·지정학", "BBC 코리아", r)
 
+        # 2-d) Google News 최근 3일(when:3d) — 교양 + 대중문화/드라마/영화/IP + 사회 현상
         gnews_beats = [
-            ("과학·우주", "과학계 발견 OR 우주 탐사 OR 천문 연구"),
-            ("역사·문화재", "고고학 발굴 OR 문화재 복원 OR 역사 사료"),
-            ("트렌드·문화", "식문화 트렌드 OR 디저트 열풍 OR 인문학 화제"),
+            ("대중문화·트렌드", "요즘 화제", "드라마 OR 영화 OR 넷플릭스 OR OTT OR 해리포터 OR 팝업 열풍 OR 신드롬"),
+            ("사회·현상", "사회 트렌드", "사회 현상 OR 세대 트렌드 OR Z세대 OR 직장인 문화 OR 신조어 OR 소비 트렌드"),
+            ("과학·우주", "과학 뉴스", "과학계 발견 OR 우주 탐사 OR 천문 연구"),
+            ("역사·문화재", "역사 뉴스", "고고학 발굴 OR 문화재 복원 OR 역사 사료"),
+            ("트렌드·문화", "문화 뉴스", "식문화 트렌드 OR 디저트 열풍 OR 전시회 화제 OR 인문학"),
         ]
-        for beat, q in gnews_beats:
-            for r in fetch_google_news_rss(q, limit=3):
-                add_cand(beat, "교양 뉴스", r)
+        for beat, tag, q in gnews_beats:
+            for r in fetch_google_news_rss(q, limit=4, now_dt=now_dt, max_age_days=4):
+                add_cand(beat, tag, r)
 
-        log(f"  - 시의성 교양 후보 수집: 총 {len(candidates)}건 (네이버 {naver_total}건 포함)")
+        # 2-e) Google Trends 상위 화제어 중 문화/사회/콘텐츠 성격 키워드 3개로 최신 기사 추가 보강
+        for kw in g_trends_clean[:3]:
+            for r in fetch_google_news_rss(f"{kw} 열풍 OR 화제 OR 인기 OR 현상", limit=2, now_dt=now_dt, max_age_days=4):
+                add_cand("대중문화·트렌드", f"실시간 화제 · {kw}", r)
+
+        log(f"  - 시의성 후보 수집: 신규 {len(candidates_fresh)}건 / 쿨다운 제외 {len(candidates_cooldown)}건 (네이버 {naver_total}건 · 실검 {len(g_trends_clean)}개)")
+
+    # 신규 후보가 충분하면 쿨다운(24시간 경과) 기사는 완전 제외, 극히 적을 때만 보조
+    candidates = candidates_fresh if len(candidates_fresh) >= 8 else (candidates_fresh + candidates_cooldown[:6])
 
     cards = []
-    # 2) Gemini 1차 편집장 선별 (잡지사 결에 딱 맞는 6건)
     if candidates and GEMINI_API_KEY:
         try:
-            cards = curate_timeliness_with_gemini(candidates, now_dt)
+            cards = curate_timeliness_with_gemini(candidates, now_dt, trending_keywords=g_trends_clean)
             if cards:
                 log(f"  - Gemini 잡지사 결 시의성 선별 완료: {len(cards)}건")
         except Exception as e:
             log(f"⚠️ 시의성 AI 선별 실패(규칙 기반으로 대체): {e}")
 
-    # 3) 규칙 기반 균형 선별 폴백 (Gemini 미설정 또는 선별 부족 시)
     if len(cards) < 6 and candidates:
         used_urls = {c.get("url") for c in cards if c.get("url")}
-        used_norms = {re.sub(r"[^가-힣a-z0-9]", "", (c.get("title") or "").lower())[:18] for c in cards}
+        used_norms = {_norm_timeliness_key(c.get("title"), "") for c in cards}
         beat_counts = {}
         for c in cards:
             beat_counts[c["category"]] = beat_counts.get(c["category"], 0) + 1
         for idx_c, cand in enumerate(candidates):
             if len(cards) >= 6:
                 break
-            norm = re.sub(r"[^가-힣a-z0-9]", "", cand["title"].lower())[:18]
+            norm = _norm_timeliness_key(cand["title"], "")
             if (cand["url"] and cand["url"] in used_urls) or norm in used_norms:
                 continue
             cat, slot = infer_timeliness_category_and_slot(f"{cand['title']} {cand['summary']}")
@@ -4040,14 +4289,14 @@ def build_live_timeliness_cards(now_dt, full_episodes, comp_recs=None):
                 "sourceLabel": cand["source"],
                 "url": cand["url"],
                 "imageUrl": cand.get("imageUrl") or "",
-                "updatedDate": now_dt.strftime("%Y-%m-%d"),
+                "updatedDate": today_str,
+                "firstSeenAt": now_dt.isoformat(),
             })
 
-    # 4) 오프라인(--rebuild-only) 또는 수집 카드가 6개 미만일 때: 최근 14일 유튜브 화제 교양 영상에서 보강
     if len(cards) < 6 and comp_recs:
-        d_14 = (now_dt - timedelta(days=14)).strftime("%Y-%m-%d")
+        d_7 = (now_dt - timedelta(days=7)).strftime("%Y-%m-%d")
         recent_hot = sorted(
-            [r for r in comp_recs if (r.get("publishedDate") or "") >= d_14 and is_deep_editorial_video(r)],
+            [r for r in comp_recs if (r.get("publishedDate") or "") >= d_7 and is_deep_editorial_video(r)],
             key=lambda x: (float(x.get("breakoutScore") or 0), int(x.get("viewCount") or 0)),
             reverse=True,
         )
@@ -4073,13 +4322,23 @@ def build_live_timeliness_cards(now_dt, full_episodes, comp_recs=None):
                 "sourceLabel": r["channelName"],
                 "url": f"https://www.youtube.com/watch?v={r['videoId']}",
                 "imageUrl": f"https://i.ytimg.com/vi/{r['videoId']}/hqdefault.jpg",
-                "updatedDate": now_dt.strftime("%Y-%m-%d"),
+                "updatedDate": today_str,
+                "firstSeenAt": now_dt.isoformat(),
             })
 
     cards = cards[:6]
     for card in cards:
         if API_KEY and not card.get("imageUrl") and card.get("url"):
             card["imageUrl"] = _fetch_article_og_image(card["url"])
+        # 최초 노출 시각 보존 (20시간 경과 시 자동 순환)
+        k_t = _norm_timeliness_key(card.get("title"), "")
+        k_u = _norm_timeliness_key("", card.get("url"))
+        prev_first = (history.get(k_t) or history.get(k_u) or {}).get("firstSeenAt") or now_dt.isoformat()
+        card["firstSeenAt"] = prev_first
+        for kk in (k_t, k_u):
+            if kk:
+                history[kk] = {"firstSeenAt": prev_first, "lastSeenAt": now_dt.isoformat(), "title": (card.get("title") or "")[:60]}
+
         hits = []
         for ep in full_episodes:
             hay = f"{ep.get('topic') or ''} {ep.get('title') or ''} {' '.join(ep.get('keywords') or [])}".lower()
@@ -4095,7 +4354,8 @@ def build_live_timeliness_cards(now_dt, full_episodes, comp_recs=None):
                 if len(hits) >= 3:
                     break
         card["relatedOwnEpisodes"] = hits
-    return cards
+
+    return cards, history
 
 
 # =========================================================================
@@ -6741,6 +7001,8 @@ def build_analytics(
     prev_radio_closing=None,
     prev_guest_profiles=None,
     prev_panel_activity=None,
+    prev_live_timeliness=None,
+    prev_timeliness_history=None,
     vid_cache=None,
 ):
     d_daily = (now_dt - timedelta(days=2)).strftime("%Y-%m-%d")
@@ -6818,27 +7080,57 @@ def build_analytics(
                 "guests": r.get("guests") or [],
             } for r in pool[:8]]
 
-    comp_30_long = [
+    # 체급 대비 급상승: 최근 7일 내 영상만 우선 선별 (1주일 지난 오래된 영상 자동 제외)
+    d_3_brk = (now_dt - timedelta(days=3)).strftime("%Y-%m-%d")
+    d_10_brk = (now_dt - timedelta(days=10)).strftime("%Y-%m-%d")
+
+    def _brk_sort_key(x):
+        pd = x.get("publishedDate") or ""
+        rec_boost = 1.25 if pd >= d_3_brk else (1.0 if pd >= d_week else 0.65)
+        return (float(x.get("breakoutScore") or 0) * rec_boost, int(x.get("viewCount") or 0))
+
+    comp_7_long = [
         r for r in comp_recs
-        if (r.get("publishedDate") or "") >= d_month
-        and int(r.get("viewCount") or 0) >= 30000
+        if (r.get("publishedDate") or "") >= d_week
+        and int(r.get("viewCount") or 0) >= 15000
         and is_deep_editorial_video(r, ch_map)
     ]
-    comp_30_sorted = sorted(
-        comp_30_long,
-        key=lambda x: (float(x.get("breakoutScore") or 0), int(x.get("viewCount") or 0)),
-        reverse=True,
-    )
+    comp_7_sorted = sorted(comp_7_long, key=_brk_sort_key, reverse=True)
     breakout_top = []
     ch_seen_brk = {}
-    for r in comp_30_sorted:
+    seen_brk_vids = set()
+    for r in comp_7_sorted:
         ck = r.get("channelKey") or ""
         if ch_seen_brk.get(ck, 0) >= 2:
             continue
         ch_seen_brk[ck] = ch_seen_brk.get(ck, 0) + 1
+        seen_brk_vids.add(r["videoId"])
         breakout_top.append(r)
         if len(breakout_top) >= 16:
             break
+
+    # 7일 이내 후보가 10편 미만일 때만 최대 10일 이내 영상으로 최소한 보강
+    if len(breakout_top) < 10:
+        comp_10_fill = sorted(
+            [
+                r for r in comp_recs
+                if d_10_brk <= (r.get("publishedDate") or "") < d_week
+                and r["videoId"] not in seen_brk_vids
+                and int(r.get("viewCount") or 0) >= 20000
+                and is_deep_editorial_video(r, ch_map)
+            ],
+            key=_brk_sort_key,
+            reverse=True,
+        )
+        for r in comp_10_fill:
+            ck = r.get("channelKey") or ""
+            if ch_seen_brk.get(ck, 0) >= 2:
+                continue
+            ch_seen_brk[ck] = ch_seen_brk.get(ck, 0) + 1
+            seen_brk_vids.add(r["videoId"])
+            breakout_top.append(r)
+            if len(breakout_top) >= 10:
+                break
 
     def make_top10(recs):
         return [{
@@ -6953,7 +7245,7 @@ def build_analytics(
         reverse=True,
     )[:14]
 
-    full_episodes = load_full_episodes_archive()
+    full_episodes = repair_and_save_episodes_archive(kept_own, now_dt, vid_cache=vid_cache)
     schedule_data = load_schedule_data()
     for ep in full_episodes:
         for g in (ep.get("guest") or "").split(","):
@@ -7240,7 +7532,13 @@ def build_analytics(
     }
     realtime_trends_top5 = realtime_by_period["surge"] or realtime_by_period["weekly"]
 
-    live_timeliness = build_live_timeliness_cards(now_dt, full_episodes, comp_recs=comp_deep)
+    live_timeliness, live_timeliness_history = build_live_timeliness_cards(
+        now_dt,
+        full_episodes,
+        comp_recs=comp_deep,
+        prev_live_timeliness=prev_live_timeliness,
+        prev_timeliness_history=prev_timeliness_history,
+    )
     kyobo_bestsellers = fetch_kyobo_bestsellers(
         now_dt,
         known_own_guests=sorted(own_guests_set),
@@ -7429,6 +7727,7 @@ def build_analytics(
         "viewerQuestions": viewer_questions[:50],
         "upcomingEvents": upcoming_events,
         "liveTimeliness": live_timeliness,
+        "liveTimelinessHistory": live_timeliness_history,
         "kyoboBestsellers": kyobo_bestsellers,
         "radioClosingNotes": radio_closing_notes,
         "meetingNotesSync": {"url": _mn_url, "text": _mn_text[:8000], "syncedAt": now_iso if _mn_text else ""},
@@ -7921,6 +8220,8 @@ def main():
     prev_radio_closing = []
     prev_guest_profiles = {}
     prev_panel_activity = {}
+    prev_live_timeliness = []
+    prev_timeliness_history = {}
     vid_cache = {}
     last_discovery_at = ""
     last_backfill_date = ""
@@ -7942,6 +8243,8 @@ def main():
                     prev_radio_closing = prev.get("radioClosingNotes") if isinstance(prev.get("radioClosingNotes"), list) else []
                     prev_guest_profiles = prev.get("guestProfiles") if isinstance(prev.get("guestProfiles"), dict) else {}
                     prev_panel_activity = prev.get("regularPanelActivity") if isinstance(prev.get("regularPanelActivity"), dict) else {}
+                    prev_live_timeliness = prev.get("liveTimeliness") if isinstance(prev.get("liveTimeliness"), list) else []
+                    prev_timeliness_history = prev.get("liveTimelinessHistory") if isinstance(prev.get("liveTimelinessHistory"), dict) else {}
                     last_discovery_at = prev.get("lastDiscoveryAt") or ""
                     last_backfill_date = prev.get("lastBackfillDate") or ""
         except Exception:
@@ -8119,6 +8422,8 @@ def main():
             prev_radio_closing=prev_radio_closing,
             prev_guest_profiles=prev_guest_profiles,
             prev_panel_activity=prev_panel_activity,
+            prev_live_timeliness=prev_live_timeliness,
+            prev_timeliness_history=prev_timeliness_history,
             vid_cache=vid_cache,
         )
     )
